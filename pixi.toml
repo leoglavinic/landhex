@@ -1,0 +1,17 @@
+[workspace]
+authors = ["Leo Glavinic <leo.glavinic@uni-a.de>"]
+channels = ["https://prefix.dev/conda-forge", "https://prefix.dev/allixender/geo", "conda-forge"]
+name = "landhex"
+platforms = ["win-64"]
+version = "0.1.0"
+
+[tasks]
+
+[dependencies]
+z7py = ">=0.1.0,<0.2"
+
+[feature.geo.dependencies]
+dggrid = "*"
+
+[environments]
+geo-env = ["geo"]
