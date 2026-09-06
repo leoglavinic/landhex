@@ -2,28 +2,120 @@
 This module generates uniform landscapes on IGEO7 (ISEA7H grid with Z7 index).
 """
 
+from z7py import get_neighbours, z7string_to_index, index_to_z7string
+
+_INVALID_NEIGHBOUR = 2**64 - 1  # z7py's sentinel for excluded/invalid neighbour slots
+
+def _dggs_neighbours(gdf, z7string):
+    """Map each gdf row label to the set of other row labels that are true DGGS neighbours (per z7py), restricted to cells actually present in gdf."""
+    z7_to_label = dict(zip(gdf[z7string], gdf.index))
+    neighbours = {}
+    for label, s in zip(gdf.index, gdf[z7string]):
+        raw = z7string_to_index(s)
+        present = set()
+        for nb_raw in get_neighbours(raw):
+            if nb_raw == _INVALID_NEIGHBOUR:
+                continue
+            nb_label = z7_to_label.get(index_to_z7string(nb_raw))
+            if nb_label is not None:
+                present.add(nb_label)
+        neighbours[label] = present
+    return neighbours
+
 def aligned_checkerboard(gdf, z7string='z7string'):
     """Populate an IGEO7 dataframe with three landscape classes (0, 1, 2) in a hexagon-friendly 'checkerboard' pattern.
 
+    Uses backtracking 3-colouring over the true DGGS adjacency graph (most-constrained cell first, backtrack on conflict) so that no two DGGS-adjacent cells ever end up sharing a class. A one-shot, no-backtracking propagation was tried first but had to be abandoned: IGEO7's aperture-7 adjacency isn't a perfectly regular triangular lattice everywhere (carries across resolution digits, the 12 icosahedron pentagons), so a cell can be reachable via two different already-coloured triangles that disagree, and a purely forward pass has no way to notice or fix that.
+
     Args:
-        gdf (geopandas.GeoDataFrame): The GeoDataFrame to colour.
-        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7.
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
 
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing 0, 1, or 2.
     """
     result = gdf.copy()
-    result['class'] = result[z7string].apply(lambda s: sum(int(d) for d in s) % 3)
+    neighbours = _dggs_neighbours(result, z7string)
+
+    order = sorted(neighbours, key=lambda label: -len(neighbours[label]))
+    classes = {}
+    tried = {}
+    i = 0
+    while 0 <= i < len(order):
+        label = order[i]
+        used = {classes[n] for n in neighbours[label] if n in classes}
+        candidates = [c for c in range(3) if c not in used and c not in tried.get(label, set())]
+        if candidates:
+            classes[label] = candidates[0]
+            tried.setdefault(label, set()).add(candidates[0])
+            i += 1
+        else:
+            tried.pop(label, None)
+            classes.pop(label, None)
+            i -= 1
+
+    if i < 0:
+        raise ValueError("No valid 3-colouring found for gdf's DGGS adjacency graph.")
+
+    result['class'] = result.index.map(classes)
     return result
 
-def aligned_rings(gdf, start_index, n_rings, n_classes, width, start_format='z7string'):
+def aligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
+    """Populate an IGEO7 dataframe with k-rings around a starting cell, itself assigned class 0. Class assignment within (0 to n_classes-1) will 'loop around' until all cells are assigned or n_rings have been drawn, with remaining cells being assigned the class 0.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        start_index (pandas.Index): Index of the centre of the rings in gdf.
+        n_rings (int): Number of k-rings to be drawn, must be >0.
+        n_classes (int): Number of classes to assign to the rings, must be >0.
+        width (int): Width of each k-ring in cells, must be >0.
+        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
+    
+    Returns:
+        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
+    """
     pass
 
-def aligned_stripes(gdf, n_classes, width):
+def aligned_stripes(gdf, n_classes, width, z7string='z7string'):
+    """Populate an IGEO7 dataframe with stripes along an arbitrarily chosen hexagonal axis.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        n_classes (int): Number of classes to assign to the strips, must be >0.
+        width (int): Width of each stripe in cells, must be >0.
+        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
+    
+    Returns:
+        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
+    """
     pass
 
-def unaligned_rings(gdf, start_index, n_rings, n_classes, width, start_format='z7string'):
+def unaligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
+    """Creates concentric rings around the centroid of the cell with a starting index in an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        start_index (pandas.Index): Index of the grid cell whose centroid will serve as the centre of the rings.
+        n_rings (int): Number of rings to be drawn, must be >0.
+        n_classes (int): Number of classes to assign to the rings, must be >0.
+        width (float): Width of each concentric ring in the unit of gdf.crs.
+        z7string (string): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
+
+    Returns:
+        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
+    """
     pass
 
-def unaligned_stripes(gdf, n_classes, width):
+def unaligned_stripes(gdf, n_classes, width, bearing, z7string='z7string'):
+    """Creates stripes throughout an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        n_classes (int): Number of classes to assign to the stripes, must be >0.
+        width (int): Width of each stripe in the unit of gdf.crs.
+        bearing (int): Azimuth of the stripes in degrees. 0 means the stripes are oriented exactly from North to South, 90 means from West to East.
+
+    Returns:
+        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
+    """
     pass
