@@ -98,18 +98,53 @@ def aligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7strin
     return result
 
 def aligned_stripes(gdf, n_classes, width, z7string='z7string'):
-    """Populate an IGEO7 dataframe with stripes along an arbitrarily chosen hexagonal axis.
+    """Populate an IGEO7 dataframe with stripes along an arbitrarily chosen hexagonal axis. Note that crossing a base cell boundary also rotates the direction of the pattern along with it due to how z7py's ordering of the get_neighbours() output works.
 
     Args:
         gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
         n_classes (int): Number of classes to assign to the strips, must be >0.
         width (int): Width of each stripe in cells, must be >0.
         z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
-    
+
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
     """
-    pass
+    result = gdf.copy()
+    labels = list(result.index)
+    z7_to_label = dict(zip(result[z7string], labels))
+    raw = {label: z7string_to_index(s) for label, s in zip(labels, result[z7string])}
+
+    AXIS_DIRECTION, OPPOSITE_DIRECTION = 0, 3
+    start = labels[0]
+    spine = {start}
+    for direction in (AXIS_DIRECTION, OPPOSITE_DIRECTION):
+        current = start
+        while True:
+            nb_raw = get_neighbours(raw[current])[direction]
+            if nb_raw == _INVALID_NEIGHBOUR:
+                break
+            nb_label = z7_to_label.get(index_to_z7string(nb_raw))
+            if nb_label is None or nb_label in spine:
+                break
+            spine.add(nb_label)
+            current = nb_label
+
+    neighbours = _dggs_neighbours(result, z7string)
+    distance = {label: 0 for label in spine}
+    queue = deque(spine)
+    while queue:
+        u = queue.popleft()
+        for v in neighbours[u]:
+            if v not in distance:
+                distance[v] = distance[u] + 1
+                queue.append(v)
+
+    classes = {
+        label: (distance[label] // width) % n_classes if label in distance else 0
+        for label in labels
+    }
+    result['class'] = result.index.map(classes)
+    return result
 
 def unaligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
     """Creates concentric rings around the centroid of the cell with a starting index in an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
