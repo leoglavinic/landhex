@@ -2,6 +2,7 @@
 This module generates uniform landscapes on IGEO7 (ISEA7H grid with Z7 index).
 """
 
+from collections import deque
 from z7py import get_neighbours, z7string_to_index, index_to_z7string
 
 _INVALID_NEIGHBOUR = 2**64 - 1  # z7py's sentinel for excluded/invalid neighbour slots
@@ -74,7 +75,27 @@ def aligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7strin
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
     """
-    pass
+    result = gdf.copy()
+    neighbours = _dggs_neighbours(result, z7string)
+
+    max_dist = n_rings * width
+    distance = {start_index: 0}
+    queue = deque([start_index])
+    while queue:
+        u = queue.popleft()
+        if distance[u] >= max_dist:
+            continue
+        for v in neighbours[u]:
+            if v not in distance:
+                distance[v] = distance[u] + 1
+                queue.append(v)
+
+    classes = {
+        label: (distance[label] // width) % n_classes if distance.get(label, max_dist) < max_dist else 0
+        for label in result.index
+    }
+    result['class'] = result.index.map(classes)
+    return result
 
 def aligned_stripes(gdf, n_classes, width, z7string='z7string'):
     """Populate an IGEO7 dataframe with stripes along an arbitrarily chosen hexagonal axis.
