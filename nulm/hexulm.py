@@ -2,7 +2,12 @@
 This module generates uniform landscapes on IGEO7 (ISEA7H grid with Z7 index).
 """
 
+import math
 from collections import deque
+
+import geopandas as gpd
+from shapely.geometry import Polygon
+
 from z7py import get_neighbours, z7string_to_index, index_to_z7string
 
 _INVALID_NEIGHBOUR = 2**64 - 1  # z7py's sentinel for excluded/invalid neighbour slots
@@ -160,7 +165,12 @@ def unaligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7str
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
     """
-    pass
+
+    result = gdf.copy()
+    centre = result.geometry.loc[start_index].centroid
+    ring = (result.geometry.centroid.distance(centre) // width).astype(int)
+    result['class'] = ring.where(ring < n_rings, 0) % n_classes
+    return result
 
 def unaligned_stripes(gdf, n_classes, width, bearing, z7string='z7string'):
     """Creates stripes throughout an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
@@ -174,4 +184,42 @@ def unaligned_stripes(gdf, n_classes, width, bearing, z7string='z7string'):
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
     """
-    pass
+    result = gdf.copy()
+
+    theta = math.radians(bearing)
+    direction = (math.sin(theta), math.cos(theta))  # unit vector along the stripes' length
+    across = (math.cos(theta), -math.sin(theta))  # unit vector across the stripes' width
+
+    minx, miny, maxx, maxy = result.total_bounds
+    pivot = ((minx + maxx) / 2, (miny + maxy) / 2)
+    corners = [(minx, miny), (minx, maxy), (maxx, miny), (maxx, maxy)]
+
+    def project(point, axis):
+        return (point[0] - pivot[0]) * axis[0] + (point[1] - pivot[1]) * axis[1]
+
+    offset_min = min(project(c, across) for c in corners)
+    offset_max = max(project(c, across) for c in corners)
+    half_length = math.hypot(maxx - minx, maxy - miny)  # generous margin along the stripes' length
+
+    def to_xy(offset, length):
+        return (
+            pivot[0] + offset * across[0] + length * direction[0],
+            pivot[1] + offset * across[1] + length * direction[1],
+        )
+
+    n_stripes = math.ceil((offset_max - offset_min) / width)
+    stripes = []
+    classes = []
+    for i in range(n_stripes):
+        o0, o1 = offset_min + i * width, offset_min + (i + 1) * width
+        stripes.append(Polygon(to_xy(o, l) for o, l in [
+            (o0, -half_length), (o1, -half_length), (o1, half_length), (o0, half_length)
+        ]))
+        classes.append(i % n_classes)
+
+    stripes_gdf = gpd.GeoDataFrame({'class': classes}, geometry=stripes, crs=result.crs)
+    centroids = gpd.GeoDataFrame(geometry=result.geometry.centroid, index=result.index, crs=result.crs)
+    joined = gpd.sjoin(centroids, stripes_gdf, how='left', predicate='within')
+    result['class'] = joined['class'].fillna(0).astype(int)
+
+    return result
