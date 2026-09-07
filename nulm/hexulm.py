@@ -151,7 +151,7 @@ def aligned_stripes(gdf, n_classes, width, z7string='z7string'):
     result['class'] = result.index.map(classes)
     return result
 
-def unaligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
+def unaligned_rings(gdf, start_index, n_rings, n_classes, width):
     """Creates concentric rings around the centroid of the cell with a starting index in an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
     Args:
@@ -172,7 +172,7 @@ def unaligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7str
     result['class'] = ring.where(ring < n_rings, 0) % n_classes
     return result
 
-def unaligned_stripes(gdf, n_classes, width, bearing, z7string='z7string'):
+def unaligned_stripes(gdf, n_classes, width, bearing):
     """Creates stripes throughout an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
     Args:

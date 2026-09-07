@@ -12,6 +12,7 @@ z7py = ">=0.1.0,<0.2"
 
 [feature.geo.dependencies]
 dggrid = "*"
+pip = ">=26.2.1,<27"
 
 [environments]
 geo-env = ["geo"]
