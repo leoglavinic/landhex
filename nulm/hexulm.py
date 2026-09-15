@@ -28,7 +28,7 @@ def _dggs_neighbours(gdf, z7string):
         neighbours[label] = present
     return neighbours
 
-def aligned_checkerboard(gdf, z7string='z7string'):
+def checkerboard(gdf, z7string='z7string'):
     """Populate an IGEO7 dataframe with three landscape classes (0, 1, 2) in a hexagon-friendly 'checkerboard' pattern.
 
     Uses backtracking 3-colouring over the true DGGS adjacency graph (most-constrained cell first, backtrack on conflict) so that no two DGGS-adjacent cells ever end up sharing a class. A one-shot, no-backtracking propagation was tried first but had to be abandoned: IGEO7's aperture-7 adjacency isn't a perfectly regular triangular lattice everywhere (carries across resolution digits, the 12 icosahedron pentagons), so a cell can be reachable via two different already-coloured triangles that disagree, and a purely forward pass has no way to notice or fix that.
@@ -66,7 +66,7 @@ def aligned_checkerboard(gdf, z7string='z7string'):
     result['class'] = result.index.map(classes)
     return result
 
-def aligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
+def rings_topo(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
     """Populate an IGEO7 dataframe with k-rings around a starting cell, itself assigned class 0. Class assignment within (0 to n_classes-1) will 'loop around' until all cells are assigned or n_rings have been drawn, with remaining cells being assigned the class 0.
 
     Args:
@@ -102,7 +102,7 @@ def aligned_rings(gdf, start_index, n_rings, n_classes, width, z7string='z7strin
     result['class'] = result.index.map(classes)
     return result
 
-def aligned_stripes(gdf, n_classes, width, z7string='z7string'):
+def stripes_topo(gdf, n_classes, width, z7string='z7string'):
     """Populate an IGEO7 dataframe with stripes along an arbitrarily chosen hexagonal axis. Note that crossing a base cell boundary also rotates the direction of the pattern along with it due to how z7py's ordering of the get_neighbours() output works.
 
     Args:
@@ -151,7 +151,7 @@ def aligned_stripes(gdf, n_classes, width, z7string='z7string'):
     result['class'] = result.index.map(classes)
     return result
 
-def unaligned_rings(gdf, start_index, n_rings, n_classes, width):
+def rings_phys(gdf, start_index, n_rings, n_classes, width):
     """Creates concentric rings around the centroid of the cell with a starting index in an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
     Args:
@@ -172,7 +172,7 @@ def unaligned_rings(gdf, start_index, n_rings, n_classes, width):
     result['class'] = ring.where(ring < n_rings, 0) % n_classes
     return result
 
-def unaligned_stripes(gdf, n_classes, width, bearing):
+def stripes_phys(gdf, n_classes, width, bearing):
     """Creates stripes throughout an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
     Args:
