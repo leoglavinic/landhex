@@ -1,0 +1,17 @@
+dggrid_operation GENERATE_GRID
+dggs_type IGEO7
+dggs_proj ISEA
+dggs_aperture 7
+dggs_topology HEXAGON
+dggs_res_spec 7
+precision 7
+dggs_vert0_azimuth 0.0
+dggs_vert0_lat 58.28252559
+dggs_vert0_lon 11.25
+dggs_orient_specify_type SPECIFIED
+clip_subset_type SEQNUMS
+clip_region_files C:\Users\Leo\landhex\nulm\temp_clip_f6203eeb-6d46-4dfc-aa6c-fe310bc39fb3.txt
+cell_output_type GDAL
+cell_output_gdal_format FlatGeobuf
+cell_output_file_name C:\Users\Leo\landhex\nulm\temp_IGEO7_7_out_f6203eeb-6d46-4dfc-aa6c-fe310bc39fb3.fgb
+point_output_type NONE
