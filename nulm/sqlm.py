@@ -5,23 +5,24 @@ Module for calculation of common landscape metrics on 'classic' grids of square 
 import math
 from collections import deque
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 
 from squlm import _grid_neighbours
 
-def _cell_size(gdf):
+def _cell_size(gdf: gpd.GeoDataFrame) -> float:
     """Side length of a cell in the unit of gdf.crs, read off the first cell; every cell of a square grid is the same."""
     minx, _, maxx, _ = gdf.geometry.iloc[0].bounds
     return maxx - minx
 
-def _patch_ids(gdf, class_value, class_column, eight_adj, row, col):
+def _patch_ids(gdf: gpd.GeoDataFrame, class_value: int | None, class_column: str, eight_adj: bool, row: str, col: str) -> pd.Series:
     """Patch id of each cell of class_value, or of every classified cell when class_value is None, as a Series."""
     ids = patches(gdf, class_column, eight_adj, row, col)
     keep = gdf[class_column].notna() if class_value is None else gdf[class_column] == class_value
     return ids[keep]
 
-def edge_density(gdf, class_column='class', count_boundary=False, row='row', col='col'):
+def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_boundary: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Edge Density (ED) of a square-grid landscape, in metres of edge per hectare of landscape.
 
     Edge is the boundary shared by two adjacent cells of differing classes. Only side-sharing (rook) neighbours have a boundary, so there is no adjacency choice here, as in FRAGSTATS; diagonal neighbours touch at a point of zero length. Every side has the same length, the cell size, and every cell the same area, its square, so ED is simply the count of unlike sides scaled by the grid's cell size; both are taken in the unit of gdf.crs, which must therefore be metric. Cells whose class is NaN count as background: their edges are excluded, but their area still counts towards the landscape total.
@@ -53,7 +54,7 @@ def edge_density(gdf, class_column='class', count_boundary=False, row='row', col
 
     return float(n_edges * cell_size / (len(gdf) * cell_size ** 2) * 10_000)
 
-def mean_patch_size(gdf, class_value=None, class_column='class', eight_adj=False, row='row', col='col'):
+def mean_patch_size(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Mean Patch Size (MPS, FRAGSTATS AREA_MN) of a square-grid landscape, in hectares.
 
     A patch is a maximal set of cells of one class that are connected through rook or, with eight_adj, queen adjacency (see patches). MPS is the mean number of cells per patch multiplied by the area of a cell, the square of the cell size in the unit of gdf.crs, which must therefore be metric. With class_value given only the patches of that class are averaged; otherwise every patch of every class is. Cells whose class is NaN count as background and form no patches.
@@ -74,7 +75,7 @@ def mean_patch_size(gdf, class_value=None, class_column='class', eight_adj=False
         return float('nan')
     return float(ids.value_counts().mean() * _cell_size(gdf) ** 2 / 10_000)
 
-def mean_shape_index(gdf, class_value=None, class_column='class', eight_adj=False, row='row', col='col'):
+def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Mean Shape Index (SHAPE_MN) of a square-grid landscape.
 
     The shape index of a patch is its perimeter divided by the smallest perimeter a patch of its area could have, so that the most compact patch scores 1 and increasingly convoluted ones score higher. The reference is the most compact polyomino, whose perimeter is known exactly (Harary & Harborth, 1976): a patch of n cells has no fewer than 2 * ceil(2 * sqrt(n)) boundary sides, which is precisely FRAGSTATS' minimum-perimeter rule for rasters. Both the perimeter and its minimum are therefore counted in cell sides rather than metres, which makes the index independent of cell size. A side is on the perimeter when the cell across it belongs to another patch, is background, or lies outside the landscape; perimeter is thus always a matter of sides, i.e. rook adjacency, while eight_adj only decides which cells belong to the same patch. Sides facing out of the landscape always count, unlike in edge_density, because a truncated perimeter could otherwise fall below the minimum and yield an index under 1. SHAPE_MN is the unweighted mean over patches; with class_value given only the patches of that class are averaged, otherwise every patch of every class is. Cells whose class is NaN count as background and form no patches.
@@ -106,7 +107,7 @@ def mean_shape_index(gdf, class_value=None, class_column='class', eight_adj=Fals
         for pid, n in n_cells.items()
     ]))
 
-def patch_density(gdf, class_value=None, class_column='class', eight_adj=False, row='row', col='col'):
+def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Patch Density (PD) of a square-grid landscape, in patches per 100 hectares.
 
     A patch is a maximal set of cells of one class that are connected through rook or, with eight_adj, queen adjacency (see patches). PD is the number of patches divided by the landscape area, which is the number of cells multiplied by the area of a cell, the square of the cell size in the unit of gdf.crs, which must therefore be metric. With class_value given only the patches of that class are counted, still over the whole landscape area as in FRAGSTATS; otherwise every patch of every class is. Cells whose class is NaN count as background: they form no patches, but their area still counts towards the landscape total.
@@ -125,7 +126,7 @@ def patch_density(gdf, class_value=None, class_column='class', eight_adj=False, 
     ids = _patch_ids(gdf, class_value, class_column, eight_adj, row, col)
     return float(ids.nunique() / (len(gdf) * _cell_size(gdf) ** 2) * 1_000_000)
 
-def patches(gdf, class_column='class', eight_adj=False, row='row', col='col'):
+def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> pd.Series:
     """Label the patches of a square-grid landscape.
 
     A patch is a maximal set of cells of one class that are connected through adjacency, i.e. a connected component of the graph whose edges join neighbouring cells of the same class. Whether only side-sharing cells (rook adjacency) or also diagonal ones (queen adjacency) neighbour each other is the one choice a square grid forces that a hexagonal grid does not, and it can change the patch count drastically: under queen adjacency each colour of a checkerboard is a single patch. Patch ids are arbitrary consecutive integers from 0. Cells whose class is NaN count as background and are left unlabelled.
@@ -159,7 +160,7 @@ def patches(gdf, class_column='class', eight_adj=False, row='row', col='col'):
 
     return pd.Series(ids, dtype='Int64').reindex(gdf.index)
 
-def percentage_like_adjacencies(gdf, class_value=None, class_column='class', eight_adj=False, row='row', col='col'):
+def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Percentage of Like Adjacencies (PLADJ) of a square-grid landscape.
 
     An adjacency is a pair of neighbouring cells, and it is a like adjacency when both hold the same class. PLADJ is the share of adjacencies that are like adjacencies, counted by the double-count method (each pair from both of its cells), which is what makes the class-level form well defined: with class_value given, it is the share of the adjacencies of cells of that class that lead to another cell of the same class; without it, it is the share across all classified cells. It is reported as a fraction rather than a percentage, as proportion is. FRAGSTATS counts only side-sharing pairs; eight_adj extends the count to diagonal pairs as well. Cells whose class is NaN count as background: adjacencies with them are excluded, as are the sides that face out of the landscape.
@@ -188,7 +189,7 @@ def percentage_like_adjacencies(gdf, class_value=None, class_column='class', eig
 
     return float(like / total) if total else float('nan')
 
-def proportion(gdf, class_value, class_column='class'):
+def proportion(gdf: gpd.GeoDataFrame, class_value: int, class_column: str = 'class') -> float:
     """Calculate the Proportion of Landscape (PLAND) held by one class of a square-grid landscape.
 
     PLAND is the number of cells whose class is the given one, divided by the number of classified cells in the landscape. It is reported as a fraction rather than a percentage, so that it composes directly with the other proportional metrics here. The class of a cell is the one that was most dominant within it, so a cell contributes either all of its area to that class or none of it; the two readings converge as resolution grows finer. Proportions are taken from cell counts, which is exact as every cell of a square grid has the same area. Cells whose class is NaN count as background and are excluded from the landscape total.
@@ -204,7 +205,7 @@ def proportion(gdf, class_value, class_column='class'):
     classes = gdf.loc[gdf[class_column].notna(), class_column]
     return float((classes == class_value).sum() / len(classes))
 
-def shannon_diversity_index(gdf, class_column='class'):
+def shannon_diversity_index(gdf: gpd.GeoDataFrame, class_column: str = 'class') -> float:
     """Calculate Shannon's Diversity Index (SHDI) of a square-grid landscape.
 
     SHDI is minus the sum, across all classes, of the proportional abundance of each class multiplied by the natural logarithm of that proportion. Proportions are taken from cell counts, which is exact as every cell of a square grid has the same area. Cells whose class is NaN count as background and are excluded from the landscape total.

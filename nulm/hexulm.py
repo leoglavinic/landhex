@@ -4,6 +4,7 @@ This module generates uniform landscapes on IGEO7 (ISEA7H grid with Z7 index).
 
 import math
 from collections import deque
+from collections.abc import Hashable
 
 import geopandas as gpd
 from shapely.geometry import Polygon
@@ -12,7 +13,7 @@ from z7py import get_neighbours, z7string_to_index, index_to_z7string
 
 _INVALID_NEIGHBOUR = 2**64 - 1  # z7py's sentinel for excluded/invalid neighbour slots
 
-def _dggs_neighbours(gdf, z7string):
+def _dggs_neighbours(gdf: gpd.GeoDataFrame, z7string: str) -> dict[Hashable, set[Hashable]]:
     """Map each gdf row label to the set of other row labels that are true DGGS neighbours (per z7py), restricted to cells actually present in gdf."""
     z7_to_label = dict(zip(gdf[z7string], gdf.index))
     neighbours = {}
@@ -28,10 +29,17 @@ def _dggs_neighbours(gdf, z7string):
         neighbours[label] = present
     return neighbours
 
-def checkerboard(gdf, z7string='z7string'):
+def _label_for_z7string(gdf: gpd.GeoDataFrame, z7: str, z7string: str) -> Hashable:
+    """Row label of the cell whose z7string column entry is z7, which must be present in gdf."""
+    matches = gdf.index[gdf[z7string] == z7]
+    if len(matches) == 0:
+        raise KeyError(f"Z7 string {z7!r} is not present in gdf[{z7string!r}].")
+    return matches[0]
+
+def checkerboard(gdf: gpd.GeoDataFrame, z7string: str = 'z7string') -> gpd.GeoDataFrame:
     """Populate an IGEO7 dataframe with three landscape classes (0, 1, 2) in a hexagon-friendly 'checkerboard' pattern.
 
-    Uses backtracking 3-colouring over the true DGGS adjacency graph (most-constrained cell first, backtrack on conflict) so that no two DGGS-adjacent cells ever end up sharing a class. A one-shot, no-backtracking propagation was tried first but had to be abandoned: IGEO7's aperture-7 adjacency isn't a perfectly regular triangular lattice everywhere (carries across resolution digits, the 12 icosahedron pentagons), so a cell can be reachable via two different already-coloured triangles that disagree, and a purely forward pass has no way to notice or fix that.
+    Uses backtracking 3-colouring over the true DGGS adjacency graph (most-constrained cell first, backtrack on conflict) so that no two DGGS-adjacent cells ever end up sharing a class.
 
     Args:
         gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
@@ -66,26 +74,27 @@ def checkerboard(gdf, z7string='z7string'):
     result['class'] = result.index.map(classes)
     return result
 
-def rings_topo(gdf, start_index, n_rings, n_classes, width, z7string='z7string'):
-    """Populate an IGEO7 dataframe with k-rings around a starting cell, itself assigned class 0. Class assignment within (0 to n_classes-1) will 'loop around' until all cells are assigned or n_rings have been drawn, with remaining cells being assigned the class 0.
+def rings_topo(gdf: gpd.GeoDataFrame, start: str, n_rings: int, n_classes: int, width: int, z7string: str = 'z7string') -> gpd.GeoDataFrame:
+    """Populate an IGEO7 dataframe with k-rings around a starting cell, itself assigned class 0. Class assignment within (0 to n_classes-1) will 'loop around' until all cells are assigned or n_rings have been drawn, with remaining cells being assigned no class (pandas.NA).
 
     Args:
         gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
-        start_index (pandas.Index): Index of the centre of the rings in gdf.
+        start (str): Z7 string representation of the centre of the rings, must be present within gdf.
         n_rings (int): Number of k-rings to be drawn, must be >0.
         n_classes (int): Number of classes to assign to the rings, must be >0.
         width (int): Width of each k-ring in cells, must be >0.
         z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
     
     Returns:
-        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
+        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column of nullable integer dtype ('Int64') containing values between 0 and n_classes-1, and pandas.NA for cells beyond the last ring.
     """
     result = gdf.copy()
     neighbours = _dggs_neighbours(result, z7string)
 
+    start_label = _label_for_z7string(result, start, z7string)
     max_dist = n_rings * width
-    distance = {start_index: 0}
-    queue = deque([start_index])
+    distance = {start_label: 0}
+    queue = deque([start_label])
     while queue:
         u = queue.popleft()
         if distance[u] >= max_dist:
@@ -96,13 +105,14 @@ def rings_topo(gdf, start_index, n_rings, n_classes, width, z7string='z7string')
                 queue.append(v)
 
     classes = {
-        label: (distance[label] // width) % n_classes if distance.get(label, max_dist) < max_dist else 0
+        label: (distance[label] // width) % n_classes
         for label in result.index
+        if label in distance and distance[label] < max_dist
     }
-    result['class'] = result.index.map(classes)
+    result['class'] = result.index.map(classes).astype('Int64')  # cells beyond the last ring are left unmapped = pd.NA
     return result
 
-def stripes_topo(gdf, n_classes, width, z7string='z7string'):
+def stripes_topo(gdf: gpd.GeoDataFrame, n_classes: int, width: int, z7string: str = 'z7string') -> gpd.GeoDataFrame:
     """Populate an IGEO7 dataframe with stripes along an arbitrarily chosen hexagonal axis. Note that crossing a base cell boundary also rotates the direction of the pattern along with it due to how z7py's ordering of the get_neighbours() output works.
 
     Args:
@@ -151,28 +161,32 @@ def stripes_topo(gdf, n_classes, width, z7string='z7string'):
     result['class'] = result.index.map(classes)
     return result
 
-def rings_phys(gdf, start_index, n_rings, n_classes, width):
-    """Creates concentric rings around the centroid of the cell with a starting index in an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
+def _rings_phys_by_label(gdf: gpd.GeoDataFrame, centre_label: Hashable, n_rings: int, n_classes: int, width: float) -> gpd.GeoDataFrame:
+    """Concentric rings around the centroid of the cell at row label centre_label; the purely geometric core of rings_phys, shared with squlm.rings_phys, whose square grids carry no Z7 strings to resolve."""
+    result = gdf.copy()
+    centre = result.geometry.loc[centre_label].centroid
+    ring = result.geometry.centroid.distance(centre) // width
+    result['class'] = (ring % n_classes).where(ring < n_rings).astype('Int64')  # cells beyond the last ring become pd.NA
+    return result
+
+def rings_phys(gdf: gpd.GeoDataFrame, start: str, n_rings: int, n_classes: int, width: float, z7string: str = 'z7string') -> gpd.GeoDataFrame:
+    """Creates concentric rings around the centroid of the cell with a starting Z7 string representation in an IGEO7 dataframe and assigns their classes to the grid cells. Cells outside the outermost ring are assigned no class (pandas.NA). The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
     Args:
         gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
-        start_index (pandas.Index): Index of the grid cell whose centroid will serve as the centre of the rings.
+        start (str): Z7 string representation of the grid cell whose centroid will serve as the centre of the rings.
         n_rings (int): Number of rings to be drawn, must be >0.
         n_classes (int): Number of classes to assign to the rings, must be >0.
         width (float): Width of each concentric ring in the unit of gdf.crs.
         z7string (string): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
 
     Returns:
-        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
+        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column of nullable integer dtype ('Int64') containing values between 0 and n_classes-1, and pandas.NA for cells beyond the last ring.
     """
 
-    result = gdf.copy()
-    centre = result.geometry.loc[start_index].centroid
-    ring = (result.geometry.centroid.distance(centre) // width).astype(int)
-    result['class'] = ring.where(ring < n_rings, 0) % n_classes
-    return result
+    return _rings_phys_by_label(gdf, _label_for_z7string(gdf, start, z7string), n_rings, n_classes, width)
 
-def stripes_phys(gdf, n_classes, width, bearing):
+def stripes_phys(gdf: gpd.GeoDataFrame, n_classes: int, width: float, bearing: float) -> gpd.GeoDataFrame:
     """Creates stripes throughout an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
     Args:
@@ -194,14 +208,14 @@ def stripes_phys(gdf, n_classes, width, bearing):
     pivot = ((minx + maxx) / 2, (miny + maxy) / 2)
     corners = [(minx, miny), (minx, maxy), (maxx, miny), (maxx, maxy)]
 
-    def project(point, axis):
+    def project(point: tuple[float, float], axis: tuple[float, float]) -> float:
         return (point[0] - pivot[0]) * axis[0] + (point[1] - pivot[1]) * axis[1]
 
     offset_min = min(project(c, across) for c in corners)
     offset_max = max(project(c, across) for c in corners)
     half_length = math.hypot(maxx - minx, maxy - miny)  # generous margin along the stripes' length
 
-    def to_xy(offset, length):
+    def to_xy(offset: float, length: float) -> tuple[float, float]:
         return (
             pivot[0] + offset * across[0] + length * direction[0],
             pivot[1] + offset * across[1] + length * direction[1],
