@@ -123,7 +123,7 @@ def rings_topo(gdf: gpd.GeoDataFrame, start: Point | tuple[float, float], n_ring
     result['class'] = result.index.map(classes).astype('Int64')  # cells beyond the last ring are left unmapped = pd.NA
     return result
 
-def stripes_topo(gdf: gpd.GeoDataFrame, n_classes: int, width: int, row: str = 'row', col: str = 'col') -> gpd.GeoDataFrame:
+def stripes_topo(gdf: gpd.GeoDataFrame, n_classes: int, width: int, row: str = 'row') -> gpd.GeoDataFrame:
     """Populate a square-grid dataframe with stripes along its rows, i.e. running West to East.
 
     Mirrors hexulm.stripes_topo, whose stripes run along an arbitrarily chosen hexagonal axis: the stripe of a cell is its distance in rows from the row of gdf's first cell, so the pattern is anchored the same way. Rook and queen adjacency agree on this distance, hence no eight_adj parameter.
