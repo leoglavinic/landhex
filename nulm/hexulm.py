@@ -129,7 +129,10 @@ def stripes_topo(gdf: gpd.GeoDataFrame, n_classes: int, width: int, z7string: st
     z7_to_label = dict(zip(result[z7string], labels))
     raw = {label: z7string_to_index(s) for label, s in zip(labels, result[z7string])}
 
-    AXIS_DIRECTION, OPPOSITE_DIRECTION = 0, 3
+    # z7py fills the 6 slots of get_neighbours() with GBT directions 1-6, whose cyclic order around a cell is 0, 2, 1, 5, 3, 4;
+    # the antipode of slot d is therefore 5 - d rather than (d + 3) % 6, and only the true antipode keeps the two arms of the spine collinear.
+    AXIS_DIRECTION = 0
+    OPPOSITE_DIRECTION = 5 - AXIS_DIRECTION
     start = labels[0]
     spine = {start}
     for direction in (AXIS_DIRECTION, OPPOSITE_DIRECTION):

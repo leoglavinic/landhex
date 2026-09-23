@@ -127,10 +127,10 @@ def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_c
     return float(ids.nunique() / (len(gdf) * _cell_size(gdf) ** 2) * 1_000_000)
 
 def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> pd.Series:
-    """Label the patches of a square-grid landscape.
+    """Label the patches of a square-grid landscape. A patch is a maximal set of cells of one class that are connected through adjacency, i.e. a connected component of the graph whose edges join neighbouring cells of the same class. Whether only side-sharing cells (rook adjacency) or also diagonal ones (queen adjacency) neighbour each other is the one choice a square grid forces that a hexagonal grid does not, and it can change the patch count drastically: under queen adjacency each colour of a checkerboard is a single patch. Patch ids are arbitrary consecutive integers from 0. Cells whose class is NaN count as background and are left unlabelled.
 
-    A patch is a maximal set of cells of one class that are connected through adjacency, i.e. a connected component of the graph whose edges join neighbouring cells of the same class. Whether only side-sharing cells (rook adjacency) or also diagonal ones (queen adjacency) neighbour each other is the one choice a square grid forces that a hexagonal grid does not, and it can change the patch count drastically: under queen adjacency each colour of a checkerboard is a single patch. Patch ids are arbitrary consecutive integers from 0. Cells whose class is NaN count as background and are left unlabelled.
-
+    Note that this method is the only instance of the eight_adj parameter being actually applied, according to the FRAGSTATS reference; all patch-based metrics rely on the result of this method being passed on to them, while cell-based metrics (percentage_like_adjacencies) ignore diagonal neighbourhoods in implementations other than this one.
+    
     Args:
         gdf (geopandas.GeoDataFrame): The classified square grid GeoDataFrame.
         class_column (str): Name of the GeoDataFrame column containing the landscape class of each cell. Default: 'class'
@@ -161,9 +161,9 @@ def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', eight_adj: bool 
     return pd.Series(ids, dtype='Int64').reindex(gdf.index)
 
 def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
-    """Calculate the Percentage of Like Adjacencies (PLADJ) of a square-grid landscape.
+    """Calculate the Percentage of Like Adjacencies (PLADJ) of a square-grid landscape. An adjacency is a pair of neighbouring cells, and it is a like adjacency when both hold the same class. PLADJ is the share of adjacencies that are like adjacencies, counted by the double-count method (each pair from both of its cells), which is what makes the class-level form well defined: with class_value given, it is the share of the adjacencies of cells of that class that lead to another cell of the same class; without it, it is the share across all classified cells. It is reported as a fraction rather than a percentage, as proportion is. FRAGSTATS counts only side-sharing pairs; eight_adj extends the count to diagonal pairs as well. Cells whose class is NaN count as background: adjacencies with them are excluded, as are the sides that face out of the landscape.
 
-    An adjacency is a pair of neighbouring cells, and it is a like adjacency when both hold the same class. PLADJ is the share of adjacencies that are like adjacencies, counted by the double-count method (each pair from both of its cells), which is what makes the class-level form well defined: with class_value given, it is the share of the adjacencies of cells of that class that lead to another cell of the same class; without it, it is the share across all classified cells. It is reported as a fraction rather than a percentage, as proportion is. FRAGSTATS counts only side-sharing pairs; eight_adj extends the count to diagonal pairs as well. Cells whose class is NaN count as background: adjacencies with them are excluded, as are the sides that face out of the landscape.
+    NB: the FRAGSTATS reference implementation does not consider diagonal neighbours valid at all, only opting to count orthogonal ones. Running this method with eight_adj=True does not have any equivalent there.
 
     Args:
         gdf (geopandas.GeoDataFrame): The classified square grid GeoDataFrame.
