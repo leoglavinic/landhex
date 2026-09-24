@@ -8,11 +8,14 @@ from collections import deque
 from collections.abc import Hashable
 
 import geopandas as gpd
-from shapely.geometry import Polygon
+import numpy as np
+import pandas as pd
+import pyproj
 
 from z7py import get_neighbours, z7string_to_index, index_to_z7string
 
 _INVALID_NEIGHBOUR = 2**64 - 1  # z7py's sentinel for excluded/invalid neighbour slots
+_GEOD = pyproj.Geod(a=6371007.181, b=6371007.181)  # WGS84 authalic sphere, the surface IGEO7 is equal-area on (as in hexlm)
 
 
 
@@ -169,79 +172,80 @@ def stripes_topo(gdf: gpd.GeoDataFrame, n_classes: int, width: int, z7string: st
     result['class'] = result.index.map(classes)
     return result
 
-def _rings_phys_by_label(gdf: gpd.GeoDataFrame, centre_label: Hashable, n_rings: int, n_classes: int, width: float) -> gpd.GeoDataFrame:
-    """Concentric rings around the centroid of the cell at row label centre_label; the purely geometric core of rings_phys, shared with squlm.rings_phys, whose square grids carry no Z7 strings to resolve."""
-    result = gdf.copy()
-    centre = result.geometry.loc[centre_label].centroid
-    ring = result.geometry.centroid.distance(centre) // width
-    result['class'] = (ring % n_classes).where(ring < n_rings).astype('Int64')  # cells beyond the last ring become pd.NA
-    return result
+def _check_geographic(gdf: gpd.GeoDataFrame) -> None:
+    """Raise if gdf's coordinates are not longitude/latitude, which the geodesic constructions below read them as."""
+    if gdf.crs is not None and not gdf.crs.is_geographic:
+        raise ValueError(f"gdf must be in a geographic CRS (longitude/latitude), not {gdf.crs.name}.")
+
+def _spherical_centroids(gdf: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Longitudes and latitudes (degrees) of the centroid of each cell of gdf, in row order.
+
+    The centroid is the normalised mean of the unit vectors of the cell's vertices, which is exact for the regular cells of IGEO7 by symmetry and, unlike the planar centroid of the longitude/latitude polygon, is unaffected by the antimeridian and by the convergence of meridians towards the poles.
+    """
+    lons, lats = [], []
+    for geom in gdf.geometry:
+        coords = np.asarray(geom.exterior.coords)[:-1]  # drop the closing vertex so no vertex is weighted twice
+        lon, lat = np.radians(coords[:, 0]), np.radians(coords[:, 1])
+        x, y, z = (np.cos(lat) * np.cos(lon)).mean(), (np.cos(lat) * np.sin(lon)).mean(), np.sin(lat).mean()
+        lons.append(math.degrees(math.atan2(y, x)))
+        lats.append(math.degrees(math.atan2(z, math.hypot(x, y))))
+    return np.array(lons), np.array(lats)
+
+def _cross_track(lons: np.ndarray, lats: np.ndarray, pivot: tuple[float, float], bearing: float) -> np.ndarray:
+    """Signed geodesic distance (metres) of each point from the great circle through pivot with the given azimuth, positive to its right."""
+    az, _, dist = _GEOD.inv(np.full_like(lons, pivot[0]), np.full_like(lats, pivot[1]), lons, lats)
+    return _GEOD.a * np.arcsin(np.sin(dist / _GEOD.a) * np.sin(np.radians(az - bearing)))
 
 def rings_phys(gdf: gpd.GeoDataFrame, start: str, n_rings: int, n_classes: int, width: float, z7string: str = 'z7string') -> gpd.GeoDataFrame:
     """Creates concentric rings around the centroid of the cell with a starting Z7 string representation in an IGEO7 dataframe and assigns their classes to the grid cells. Cells outside the outermost ring are assigned no class (pandas.NA). The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
+    The ring of a cell is the geodesic distance between its centroid and that of the start cell, measured on the WGS84 authalic sphere (the surface IGEO7 is equal-area on, as in hexlm), divided by width. Measuring on the sphere rather than in a projection keeps the rings circular and their width true wherever the grid lies.
+
     Args:
-        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour, in longitude/latitude.
         start (str): Z7 string representation of the grid cell whose centroid will serve as the centre of the rings.
         n_rings (int): Number of rings to be drawn, must be >0.
         n_classes (int): Number of classes to assign to the rings, must be >0.
-        width (float): Width of each concentric ring in the unit of gdf.crs.
+        width (float): Width of each concentric ring in metres.
         z7string (string): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
 
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column of nullable integer dtype ('Int64') containing values between 0 and n_classes-1, and pandas.NA for cells beyond the last ring.
     """
-
-    return _rings_phys_by_label(gdf, _label_for_z7string(gdf, start, z7string), n_rings, n_classes, width)
+    _check_geographic(gdf)
+    result = gdf.copy()
+    lons, lats = _spherical_centroids(result)
+    centre = result.index.get_loc(_label_for_z7string(result, start, z7string))
+    _, _, dist = _GEOD.inv(np.full_like(lons, lons[centre]), np.full_like(lats, lats[centre]), lons, lats)
+    ring = pd.Series(dist // width, index=result.index)
+    result['class'] = (ring % n_classes).where(ring < n_rings).astype('Int64')  # cells beyond the last ring become pd.NA
+    return result
 
 def stripes_phys(gdf: gpd.GeoDataFrame, n_classes: int, width: float, bearing: float) -> gpd.GeoDataFrame:
     """Creates stripes throughout an IGEO7 dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
+    The stripes are bands of equal geodesic width parallel to a great circle that runs through the centre of the landscape at the given azimuth; the stripe of a cell is the cross-track distance of its centroid from that great circle, measured on the WGS84 authalic sphere (the surface IGEO7 is equal-area on, as in hexlm). The bands are counted from the cell vertex that lies furthest to the left of the great circle, so that the first stripe starts at the landscape's edge. Over large extents a great circle departs from a constant compass bearing, so the azimuth is exact only at the centre.
+
     Args:
-        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour.
+        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to colour, in longitude/latitude.
         n_classes (int): Number of classes to assign to the stripes, must be >0.
-        width (int): Width of each stripe in the unit of gdf.crs.
-        bearing (int): Azimuth of the stripes in degrees. 0 means the stripes are oriented exactly from North to South, 90 means from West to East.
+        width (float): Width of each stripe in metres.
+        bearing (float): Azimuth of the stripes in degrees. 0 means the stripes are oriented exactly from North to South, 90 means from West to East.
 
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
     """
+    _check_geographic(gdf)
     result = gdf.copy()
+    lons, lats = _spherical_centroids(result)
 
-    theta = math.radians(bearing)
-    direction = (math.sin(theta), math.cos(theta))  # unit vector along the stripes' length
-    across = (math.cos(theta), -math.sin(theta))  # unit vector across the stripes' width
+    # centre of the landscape: normalised mean of the cell centroids' unit vectors
+    lon_r, lat_r = np.radians(lons), np.radians(lats)
+    x, y, z = (np.cos(lat_r) * np.cos(lon_r)).mean(), (np.cos(lat_r) * np.sin(lon_r)).mean(), np.sin(lat_r).mean()
+    pivot = (math.degrees(math.atan2(y, x)), math.degrees(math.atan2(z, math.hypot(x, y))))
 
-    minx, miny, maxx, maxy = result.total_bounds
-    pivot = ((minx + maxx) / 2, (miny + maxy) / 2)
-    corners = [(minx, miny), (minx, maxy), (maxx, miny), (maxx, maxy)]
-
-    def project(point: tuple[float, float], axis: tuple[float, float]) -> float:
-        return (point[0] - pivot[0]) * axis[0] + (point[1] - pivot[1]) * axis[1]
-
-    offset_min = min(project(c, across) for c in corners)
-    offset_max = max(project(c, across) for c in corners)
-    half_length = math.hypot(maxx - minx, maxy - miny)  # generous margin along the stripes' length
-
-    def to_xy(offset: float, length: float) -> tuple[float, float]:
-        return (
-            pivot[0] + offset * across[0] + length * direction[0],
-            pivot[1] + offset * across[1] + length * direction[1],
-        )
-
-    n_stripes = math.ceil((offset_max - offset_min) / width)
-    stripes = []
-    classes = []
-    for i in range(n_stripes):
-        o0, o1 = offset_min + i * width, offset_min + (i + 1) * width
-        stripes.append(Polygon(to_xy(o, l) for o, l in [
-            (o0, -half_length), (o1, -half_length), (o1, half_length), (o0, half_length)
-        ]))
-        classes.append(i % n_classes)
-
-    stripes_gdf = gpd.GeoDataFrame({'class': classes}, geometry=stripes, crs=result.crs)
-    centroids = gpd.GeoDataFrame(geometry=result.geometry.centroid, index=result.index, crs=result.crs)
-    joined = gpd.sjoin(centroids, stripes_gdf, how='left', predicate='within')
-    result['class'] = joined['class'].fillna(0).astype(int)
-
+    vertices = np.concatenate([np.asarray(geom.exterior.coords) for geom in result.geometry])
+    offset_min = _cross_track(vertices[:, 0], vertices[:, 1], pivot, bearing).min()
+    stripe = (_cross_track(lons, lats, pivot, bearing) - offset_min) // width
+    result['class'] = (stripe % n_classes).astype(int)
     return result

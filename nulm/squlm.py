@@ -2,15 +2,14 @@
 This module generates uniform landscapes on 'classic' grids of square cells, mirroring hexulm for IGEO7.
 """
 
+import math
 from collections import deque
 from collections.abc import Hashable
 from typing import Any
 
 import geopandas as gpd
 import numpy as np
-from shapely.geometry import Point, box
-
-import hexulm
+from shapely.geometry import Point, Polygon, box
 
 _ROOK = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _QUEEN = _ROOK + ((-1, -1), (-1, 1), (1, -1), (1, 1))
@@ -145,7 +144,7 @@ def stripes_topo(gdf: gpd.GeoDataFrame, n_classes: int, width: int, row: str = '
 def rings_phys(gdf: gpd.GeoDataFrame, start: Point | tuple[float, float], n_rings: int, n_classes: int, width: float) -> gpd.GeoDataFrame:
     """Creates concentric rings around the centroid of the cell containing a starting point in a square-grid dataframe and assigns their classes to the grid cells. Cells outside the outermost ring are assigned no class (pandas.NA). The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
-    The construction is purely geometric, so this is the shared core of hexulm.rings_phys applied unchanged, entered by row label once start has been resolved to a cell.
+    The construction is planar: distances are measured between cell centroids in gdf's CRS, which must therefore be metric. It mirrors hexulm.rings_phys, which measures the same distances geodesically.
 
     Args:
         gdf (geopandas.GeoDataFrame): The square grid GeoDataFrame to colour.
@@ -157,12 +156,16 @@ def rings_phys(gdf: gpd.GeoDataFrame, start: Point | tuple[float, float], n_ring
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column of nullable integer dtype ('Int64') containing values between 0 and n_classes-1, and pandas.NA for cells beyond the last ring.
     """
-    return hexulm._rings_phys_by_label(gdf, _label_for_point(gdf, start), n_rings, n_classes, width)
+    result = gdf.copy()
+    centre = result.geometry.loc[_label_for_point(result, start)].centroid
+    ring = result.geometry.centroid.distance(centre) // width
+    result['class'] = (ring % n_classes).where(ring < n_rings).astype('Int64')  # cells beyond the last ring become pd.NA
+    return result
 
 def stripes_phys(gdf: gpd.GeoDataFrame, n_classes: int, width: float, bearing: float) -> gpd.GeoDataFrame:
     """Creates stripes throughout a square-grid dataframe and assigns their classes to the grid cells. The result is unaligned to the grid and thus does not necessarily follow a regular pattern within it.
 
-    The construction is purely geometric, so this is hexulm.stripes_phys applied unchanged.
+    The construction is planar: the stripes are bands of the given width in gdf's CRS, which must therefore be metric, laid out from the corner of gdf's bounding box that lies furthest across them. It mirrors hexulm.stripes_phys, which measures the same offsets geodesically.
 
     Args:
         gdf (geopandas.GeoDataFrame): The square grid GeoDataFrame to colour.
@@ -173,4 +176,42 @@ def stripes_phys(gdf: gpd.GeoDataFrame, n_classes: int, width: float, bearing: f
     Returns:
         geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing integer values between 0 and n_classes-1.
     """
-    return hexulm.stripes_phys(gdf, n_classes, width, bearing)
+    result = gdf.copy()
+
+    theta = math.radians(bearing)
+    direction = (math.sin(theta), math.cos(theta))  # unit vector along the stripes' length
+    across = (math.cos(theta), -math.sin(theta))  # unit vector across the stripes' width
+
+    minx, miny, maxx, maxy = result.total_bounds
+    pivot = ((minx + maxx) / 2, (miny + maxy) / 2)
+    corners = [(minx, miny), (minx, maxy), (maxx, miny), (maxx, maxy)]
+
+    def project(point: tuple[float, float], axis: tuple[float, float]) -> float:
+        return (point[0] - pivot[0]) * axis[0] + (point[1] - pivot[1]) * axis[1]
+
+    offset_min = min(project(c, across) for c in corners)
+    offset_max = max(project(c, across) for c in corners)
+    half_length = math.hypot(maxx - minx, maxy - miny)  # generous margin along the stripes' length
+
+    def to_xy(offset: float, length: float) -> tuple[float, float]:
+        return (
+            pivot[0] + offset * across[0] + length * direction[0],
+            pivot[1] + offset * across[1] + length * direction[1],
+        )
+
+    n_stripes = math.ceil((offset_max - offset_min) / width)
+    stripes = []
+    classes = []
+    for i in range(n_stripes):
+        o0, o1 = offset_min + i * width, offset_min + (i + 1) * width
+        stripes.append(Polygon(to_xy(o, l) for o, l in [
+            (o0, -half_length), (o1, -half_length), (o1, half_length), (o0, half_length)
+        ]))
+        classes.append(i % n_classes)
+
+    stripes_gdf = gpd.GeoDataFrame({'class': classes}, geometry=stripes, crs=result.crs)
+    centroids = gpd.GeoDataFrame(geometry=result.geometry.centroid, index=result.index, crs=result.crs)
+    joined = gpd.sjoin(centroids, stripes_gdf, how='left', predicate='within')
+    result['class'] = joined['class'].fillna(0).astype(int)
+
+    return result
