@@ -5,7 +5,7 @@ This module generates uniform landscapes on IGEO7 (ISEA7H grid with Z7 index) ..
 
 import math
 from collections import deque
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable
 
 import geopandas as gpd
 from shapely.geometry import Polygon
@@ -244,83 +244,4 @@ def stripes_phys(gdf: gpd.GeoDataFrame, n_classes: int, width: float, bearing: f
     joined = gpd.sjoin(centroids, stripes_gdf, how='left', predicate='within')
     result['class'] = joined['class'].fillna(0).astype(int)
 
-    return result
-
-
-
-# ======== SAMPLING AND CLASSIFICATION OF NEUTRAL LANDSCAPES ========
-
-def sample_at_centroids(gdf_hex: gpd.GeoDataFrame, gdf_nlm: gpd.GeoDataFrame, value_column: str='value') -> gpd.GeoDataFrame:
-    """Samples the values of a (typically square-pixel) neutral landscape model at the centroid of each cell of an IGEO7 dataframe.
-
-    Args:
-        gdf_hex (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to sample values for.
-        gdf_nlm (geopandas.GeoDataFrame): GeoDataFrame of polygons covering gdf_hex, each carrying a value in value_column. Should use a metric CRS; the centroids of gdf_hex are computed after reprojecting to it.
-        value_column (str): Name of the gdf_nlm column containing the values to sample; the sampled values are written to a column of the same name. Default: 'value'
-
-    Returns:
-        geopandas.GeoDataFrame: Copy of gdf_hex (in its original CRS) with an appended value_column containing the value of the gdf_nlm polygon each cell centroid lies in, and NaN for centroids outside all polygons. Centroids on a shared polygon boundary take the value of one of the adjacent polygons.
-    """
-    result = gdf_hex.copy()
-
-    centroids = gpd.GeoDataFrame(geometry=result.geometry.to_crs(gdf_nlm.crs).centroid, index=result.index, crs=gdf_nlm.crs)
-    joined = gpd.sjoin(centroids, gdf_nlm[[value_column, gdf_nlm.geometry.name]], how='left', predicate='intersects')
-    joined = joined[~joined.index.duplicated(keep='first')]  # centroids on a boundary intersect several polygons
-    result[value_column] = joined[value_column]
-
-    return result
-
-def classify(gdf: gpd.GeoDataFrame, weights: Mapping[Hashable, float], match_weights: bool=True, value_column: str='value') -> gpd.GeoDataFrame:
-    """Classifies the continuous values of an IGEO7 dataframe so that the class frequencies follow a given weight distribution as closely as possible. As all IGEO7 cells of one resolution have equal areas, frequencies are counted in cells.
-
-    Classes are assigned in ascending order of value: the first key of weights receives the lowest values, the last key the highest. The boundary between two classes is placed at the cell count closest to the cumulative weight of all classes below it.
-
-    Args:
-        gdf (geopandas.GeoDataFrame): The IGEO7 grid GeoDataFrame to classify.
-        weights (Mapping[Hashable, float]): Classes and their relative weights, ordered from lowest to highest values. Weights must be >=0 and need not sum to 1.
-        match_weights (bool): If True, class frequencies are kept as close to weights as possible, even if cells with equal values end up in different classes (ties are then broken by row order). If False, cells with equal values always share a class, and each class boundary is moved to the nearest change in value instead, at the cost of distorting the class frequencies (and possibly leaving classes empty). Default: True
-        value_column (str): Name of the GeoDataFrame column containing the continuous values to classify. Default: 'value'
-
-    Returns:
-        geopandas.GeoDataFrame: Copy of gdf with an appended 'class' column containing the keys of weights. If all keys are integers, the column is of nullable integer dtype ('Int64') and cells without a value are pandas.NA; otherwise it is of object dtype and they are NaN.
-    """
-    if not weights:
-        raise ValueError("weights must contain at least one class.")
-    if any(w < 0 for w in weights.values()):
-        raise ValueError("weights must not be negative.")
-    total_weight = sum(weights.values())
-    if total_weight <= 0:
-        raise ValueError("weights must not sum to 0.")
-
-    result = gdf.copy()
-
-    ordered = result[value_column].dropna().sort_values(kind='stable')  # stable, so ties are broken by row order
-    n = len(ordered)
-
-    # exact cell counts at which each class ends according to the weights (the last class always ends at n)
-    targets = []
-    cumulative_weight = 0
-    for w in list(weights.values())[:-1]:
-        cumulative_weight += w
-        targets.append(n * cumulative_weight / total_weight)
-
-    if match_weights:
-        cuts = [math.floor(t + 0.5) for t in targets]
-    else:
-        # positions at which the value changes, i.e. the only cuts that keep equal values in the same class
-        values = ordered.to_numpy()
-        candidates = [0] + [i for i in range(1, n) if values[i] != values[i - 1]] + [n]
-        cuts = [min(candidates, key=lambda c: (abs(c - t), c)) for t in targets]  # ties go to the lower cut
-    cuts.append(n)
-
-    classes = {}
-    start = 0
-    for key, end in zip(weights, cuts):
-        for label in ordered.index[start:end]:
-            classes[label] = key
-        start = end
-
-    result['class'] = result.index.map(classes)  # cells without a value are left unmapped = NaN
-    if all(isinstance(key, int) and not isinstance(key, bool) for key in weights):
-        result['class'] = result['class'].astype('Int64')
     return result
