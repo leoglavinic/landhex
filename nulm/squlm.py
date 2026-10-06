@@ -36,9 +36,9 @@ def _label_for_point(gdf: gpd.GeoDataFrame, start: Point | tuple[float, float]) 
     return matches[0]
 
 def grid(bounds: tuple[float, float, float, float], cell_size: float, crs: Any, row: str = 'row', col: str = 'col') -> gpd.GeoDataFrame:
-    """Build a grid of square cells inside a rectangular extent.
+    """Build a grid of square cells covering a rectangular extent.
 
-    As many whole cells as fit are laid out, centred within the extent so that any slack is shared equally between its sides. Rows count upwards from the bottom and columns rightwards from the left, so that (row, col) plays the role z7string plays for IGEO7: the sole source of adjacency for every function in this module and in sqlm. Cells are exactly equal-area in the given CRS.
+    Every cell whose centre falls within the extent is laid out, i.e. the extent divided by the cell size rounded to the nearest whole number of cells per axis, and the cells are centred on the extent so that any overhang or slack (less than half a cell) is shared equally between its sides. This is the same rule as keeping the IGEO7 cells whose centroid lies within a clipping box, so that both grids cover about the same area. Rows count upwards from the bottom and columns rightwards from the left, so that (row, col) plays the role z7string plays for IGEO7: the sole source of adjacency for every function in this module and in sqlm. Cells are exactly equal-area in the given CRS.
 
     Args:
         bounds (tuple): The extent to fill as (minx, miny, maxx, maxy) in the unit of crs, e.g. a shapely geometry's .bounds or a GeoDataFrame's .total_bounds.
@@ -51,8 +51,7 @@ def grid(bounds: tuple[float, float, float, float], cell_size: float, crs: Any, 
         geopandas.GeoDataFrame: The grid, one square cell per row, with integer row and col columns.
     """
     minx, miny, maxx, maxy = bounds
-    # rounded before truncation so an extent of exactly n cells is not floored to n - 1 by floating-point error
-    n_rows, n_cols = int(round((maxy - miny) / cell_size, 6)), int(round((maxx - minx) / cell_size, 6))
+    n_rows, n_cols = round((maxy - miny) / cell_size), round((maxx - minx) / cell_size)
     x0 = minx + ((maxx - minx) - n_cols * cell_size) / 2
     y0 = miny + ((maxy - miny) - n_rows * cell_size) / 2
 
