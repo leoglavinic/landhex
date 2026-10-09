@@ -9,8 +9,9 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pyproj
+import shapely
 
-from hexulm import _dggs_neighbours
+from hexulm import _dggs_neighbours, _spherical_centroids
 from z7py import get_cell_area_m2, get_z7string_resolution
 
 _GEOD = pyproj.Geod(a=6371007.181, b=6371007.181)  # WGS84 authalic sphere, the surface IGEO7 is equal-area on
@@ -20,6 +21,27 @@ def _patch_ids(gdf: gpd.GeoDataFrame, class_value: int | None, class_column: str
     ids = patches(gdf, class_column, z7string)
     keep = gdf[class_column].notna() if class_value is None else gdf[class_column] == class_value
     return ids[keep]
+
+def _patch_cells_and_sides(gdf: gpd.GeoDataFrame, patch_of: dict, z7string: str) -> tuple[dict, dict]:
+    """Number of cells and of perimeter sides of each patch in patch_of, a mapping of row label to patch id, as two dicts keyed by patch id. A side is on the perimeter unless the cell across it belongs to the same patch."""
+    neighbours = _dggs_neighbours(gdf, z7string)
+    n_cells, n_boundary = {}, {}
+    for label, pid in patch_of.items():
+        n_sides = len(gdf.geometry[label].exterior.coords) - 1
+        n_cells[pid] = n_cells.get(pid, 0) + 1
+        n_boundary[pid] = n_boundary.get(pid, 0) + n_sides - sum(patch_of.get(nb) == pid for nb in neighbours[label])
+    return n_cells, n_boundary
+
+def _nearest_same_class(geoms: gpd.GeoSeries, classes: pd.Series) -> gpd.GeoSeries:
+    """Shortest line from each geometry in geoms to the nearest other one of the same class, classes giving the class of each geometry in the same order, for every geometry whose class has another; the lines are in the coordinates of geoms and indexed like it."""
+    lines = []
+    for value in classes.unique():
+        group = geoms[(classes == value).to_numpy()]
+        if len(group) < 2:
+            continue
+        src, dst = group.sindex.nearest(group, return_all=False, exclusive=True)
+        lines.append(gpd.GeoSeries(shapely.shortest_line(group.to_numpy()[src], group.to_numpy()[dst]), index=group.index[src], crs=geoms.crs))
+    return pd.concat(lines) if lines else gpd.GeoSeries(crs=geoms.crs)
 
 def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_boundary: bool = False, z7string: str = 'z7string') -> float:
     """Calculate the Edge Density (ED) of an IGEO7 landscape, in metres of edge per hectare of landscape.
@@ -64,6 +86,41 @@ def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_bound
 
     return float(edge_m / area_m2 * 10_000)
 
+def mean_euclidean_nearest_neighbor_distance(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', centroids: bool = False, z7string: str = 'z7string') -> float:
+    """Calculate the Mean Euclidean Nearest-Neighbour Distance (ENN_MN) of an IGEO7 landscape, in metres.
+
+    The nearest-neighbour distance of a patch is the shortest distance from it to any other patch of the same class, and ENN_MN is its unweighted mean over patches. FRAGSTATS defines that distance edge to edge but, on rasters, measures it from cell centre to cell centre, which adds about one cell width to every gap, half a cell on either side: an offset that shrinks with resolution and differs between grid geometries. By default it is therefore measured edge to edge, between the outlines of the two patches' cells, so that the remaining differences to sqlm and vectlm are only those of how the grid represents the landscape; with centroids, it is measured between the nearest two cell centres instead, as FRAGSTATS does, taking the spherical centroid of each cell. As three hexagons meeting at a vertex all share an edge with one another, two patches of a class never touch, and the smallest possible gap is one cell side. The imperfect tiling of DGGRID's cell polygons (see edge_density) does not matter here, as two patches of a class are always at least a cell apart. The nearest pair of points is searched for in longitude/latitude, with longitude scaled by the cosine of the landscape's mean latitude so that both axes have about the same scale, and the distance between that pair is then measured geodesically on the WGS84 authalic sphere, the surface IGEO7 is equal-area on, so no projection distortion enters the result. The scaling is exact only at the mean latitude, so where two candidates are nearly equidistant across a tall landscape, the search may settle on the marginally longer one; landscapes crossing the antimeridian are not supported. Patches without another patch of their class have no nearest neighbour and are left out of the mean, as in FRAGSTATS. With class_value given only the patches of that class are averaged; otherwise every patch of every class is, each measured to the nearest patch of its own class. Cells whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified IGEO7 grid GeoDataFrame.
+        class_value: The landscape class whose patches are averaged, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each cell. Default: 'class'
+        centroids (bool): Whether to measure between the nearest cell centres of two patches, as FRAGSTATS does, rather than between their nearest edges or vertices. Default: False
+        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
+
+    Returns:
+        float: ENN_MN in metres, which is small when the patches of each class lie close together and grows as they are spread further apart; NaN when no patch of the class has another patch of its class.
+    """
+    ids = _patch_ids(gdf, class_value, class_column, z7string)
+    if ids.empty:
+        return float('nan')
+
+    cells = gdf.geometry[ids.index].to_crs(4326)
+    geoms = gpd.points_from_xy(*_spherical_centroids(cells)) if centroids else cells.to_numpy()
+    scale = math.cos(math.radians(cells.total_bounds[[1, 3]].mean()))
+    geoms = shapely.transform(np.asarray(geoms), lambda xy: xy * [scale, 1])
+
+    pids = ids.to_numpy(dtype=np.int64)
+    patch_geoms = gpd.GeoDataFrame({'pid': pids}, geometry=geoms).dissolve('pid').geometry
+    patch_class = gdf.loc[ids.index, class_column].groupby(pids).first()[patch_geoms.index]
+
+    lines = _nearest_same_class(patch_geoms, patch_class)
+    if lines.empty:
+        return float('nan')
+    ends = shapely.get_coordinates(lines.to_numpy()).reshape(-1, 2, 2) / [scale, 1]
+    _, _, dist = _GEOD.inv(ends[:, 0, 0], ends[:, 0, 1], ends[:, 1, 0], ends[:, 1, 1])
+    return float(dist.mean())
+
 def mean_patch_size(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', z7string: str = 'z7string') -> float:
     """Calculate the Mean Patch Size (MPS, FRAGSTATS AREA_MN) of an IGEO7 landscape, in hectares.
 
@@ -101,13 +158,7 @@ def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, clas
     patch_of = _patch_ids(gdf, class_value, class_column, z7string).to_dict()
     if not patch_of:
         return float('nan')
-    neighbours = _dggs_neighbours(gdf, z7string)
-
-    n_cells, n_boundary = {}, {}
-    for label, pid in patch_of.items():
-        n_sides = len(gdf.geometry[label].exterior.coords) - 1
-        n_cells[pid] = n_cells.get(pid, 0) + 1
-        n_boundary[pid] = n_boundary.get(pid, 0) + n_sides - sum(patch_of.get(nb) == pid for nb in neighbours[label])
+    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, z7string)
 
     # ceil(sqrt(m)) in integer arithmetic, as 12n - 3 is a perfect square for the exactly compact sizes 1, 7, 19, ...
     return float(np.mean([
@@ -191,6 +242,34 @@ def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None =
                 like += classes[nb] == classes[label]
 
     return float(like / total) if total else float('nan')
+
+def perimeter_area_fractal_dimension(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', min_patches: int = 10, z7string: str = 'z7string') -> float:
+    """Calculate the perimeter-area fractal dimension of the patches of an IGEO7 landscape (or a class within it), mirroring the PAFRAC metric in FRAGSTATS.
+
+    PAFRAC is 2 divided by the slope of the least-squares line obtained by regressing the natural logarithm of patch area on the natural logarithm of patch perimeter across patches, area being the dependent variable as in FRAGSTATS. Compact shapes, whose area grows with the square of their perimeter, give a slope of 2 and thus a PAFRAC of 1; shapes so convoluted that their area grows only in proportion to their perimeter give a slope of 1 and a PAFRAC of 2. Area is counted in cells and perimeter in cell sides, as in mean_shape_index: converting them to metres would scale every patch by the same factors, which only shifts the intercept of the line on the log scale and leaves its slope unchanged, so no geodesic measurement is needed. This assumes every side has the same length, which the slight variation of IGEO7 side lengths across a study area violates negligibly; the 12 icosahedron pentagons simply contribute five sides. A side is on the perimeter when the cell across it belongs to another patch, is background, or lies outside the landscape. The lattice is not corrected for: small patches can only take a few (perimeter, area) pairs, a single cell always having 6 sides, so landscapes dominated by small patches pull the fit towards those points, just as in FRAGSTATS on rasters. With class_value given only the patches of that class enter the regression; otherwise every patch of every class does. Cells whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified IGEO7 grid GeoDataFrame.
+        class_value: The landscape class whose patches enter the regression, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each cell. Default: 'class'
+        min_patches (int): Fewest patches the regression is fitted to; with fewer, the result is NaN. FRAGSTATS uses 10. Default: 10
+        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
+
+    Returns:
+        float: PAFRAC, which approaches 1 for patches of simple, compact shape and 2 for highly convoluted ones; NaN when there are fewer than min_patches patches of the class, or when every patch has the same perimeter, which leaves the slope undefined.
+    """
+    patch_of = _patch_ids(gdf, class_value, class_column, z7string).to_dict()
+    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, z7string)
+    if not n_cells or len(n_cells) < min_patches:
+        return float('nan')
+
+    ln_area = np.log([n_cells[pid] for pid in n_cells])
+    ln_perimeter = np.log([n_boundary[pid] for pid in n_cells])
+    if np.ptp(ln_perimeter) == 0:
+        return float('nan')
+
+    slope = np.polyfit(ln_perimeter, ln_area, 1)[0]
+    return float(2 / slope)
 
 def proportion(gdf: gpd.GeoDataFrame, class_value: int, class_column: str = 'class') -> float:
     """Calculate the Proportion of Landscape (PLAND) held by one class of an IGEO7 landscape.

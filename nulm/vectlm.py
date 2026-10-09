@@ -3,8 +3,78 @@ Class with some functions for calculating a selection of landscape metrics on ve
 """
 
 import warnings
+from collections import deque
+from collections.abc import Hashable
 
 import geopandas as gpd
+import numpy as np
+import pandas as pd
+import shapely
+
+def _warn_if_not_metric(gdf: gpd.GeoDataFrame, subject: str) -> None:
+    """Warn when gdf has no CRS or one not in metres, as subject (a plural noun phrase) is then measured in whatever unit it has."""
+    if gdf.crs is None:
+        warnings.warn(f'gdf has no CRS, so {subject} are taken to be in metres without any check.')
+    elif (unit := gdf.crs.axis_info[0].unit_name) not in ('metre', 'meter'):
+        warnings.warn(f'The CRS of gdf ({gdf.crs.name}) is in {unit}, not metres, so {subject} are in {unit} as well.')
+
+def _intersecting_pairs(gdf: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Positions of each pair of distinct polygons in gdf that intersect at all, as two aligned arrays, each pair once."""
+    left, right = gdf.sindex.query(gdf.geometry, predicate='intersects')
+    pairs = left < right
+    return left[pairs], right[pairs]
+
+def _shared_edges(gdf: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Positions of each pair of polygons in gdf whose boundaries share a line of positive length, as two aligned arrays, each pair once, along with the length of that line in the unit of gdf.crs."""
+    left, right = _intersecting_pairs(gdf)
+    boundaries = gdf.geometry.boundary.to_numpy()
+    length = shapely.length(shapely.intersection(boundaries[left], boundaries[right]))
+    shares_edge = length > 0
+    return left[shares_edge], right[shares_edge], length[shares_edge]
+
+def _polygon_neighbours(gdf: gpd.GeoDataFrame, point_adj: bool) -> dict[Hashable, set[Hashable]]:
+    """Map each gdf row label to the set of other row labels whose polygons share an edge of positive length (or, with point_adj, touch at all), as found through the spatial index."""
+    left, right = _intersecting_pairs(gdf)
+
+    if not point_adj:
+        # DE-9IM for 'nothing but isolated boundary points in common'; overlaps still count, so that an invalid coverage cannot split a patch
+        geoms = gdf.geometry.to_numpy()
+        shares_edge = ~shapely.relate_pattern(geoms[left], geoms[right], 'FF*F0****')
+        left, right = left[shares_edge], right[shares_edge]
+
+    neighbours = {label: set() for label in gdf.index}
+    for a, b in zip(gdf.index[left], gdf.index[right]):
+        neighbours[a].add(b)
+        neighbours[b].add(a)
+    return neighbours
+
+def _patch_ids(gdf: gpd.GeoDataFrame, class_value: int | None, class_column: str, point_adj: bool) -> pd.Series:
+    """Patch id of each polygon of class_value, or of every classified polygon when class_value is None, as a Series."""
+    ids = patches(gdf, class_column, point_adj)
+    keep = gdf[class_column].notna() if class_value is None else gdf[class_column] == class_value
+    return ids[keep]
+
+def _patch_perimeters_and_areas(gdf: gpd.GeoDataFrame, ids: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Perimeter and area of each patch in ids, the patch id of each polygon as _patch_ids returns it, as two Series indexed by patch id in the unit of gdf.crs. The perimeter is the summed perimeter of the patch's polygons less twice every edge shared between two of them, as such an edge lies inside the patch and is counted in the perimeter of both."""
+    area = gdf.geometry.area[ids.index].groupby(ids).sum()
+    perimeter = gdf.geometry.length[ids.index].groupby(ids).sum()
+
+    patch_of = ids.reindex(gdf.index).fillna(-1).to_numpy(dtype=np.int64)
+    left, right, length = _shared_edges(gdf)
+    within = (patch_of[left] == patch_of[right]) & (patch_of[left] >= 0)
+    interior = pd.Series(length[within]).groupby(patch_of[left][within]).sum()
+    return perimeter - 2 * interior.reindex(perimeter.index, fill_value=0).to_numpy(), area
+
+def _nearest_same_class(geoms: gpd.GeoSeries, classes: pd.Series) -> gpd.GeoSeries:
+    """Shortest line from each geometry in geoms to the nearest other one of the same class, classes giving the class of each geometry in the same order, for every geometry whose class has another; the lines are in the coordinates of geoms and indexed like it."""
+    lines = []
+    for value in classes.unique():
+        group = geoms[(classes == value).to_numpy()]
+        if len(group) < 2:
+            continue
+        src, dst = group.sindex.nearest(group, return_all=False, exclusive=True)
+        lines.append(gpd.GeoSeries(shapely.shortest_line(group.to_numpy()[src], group.to_numpy()[dst]), index=group.index[src], crs=geoms.crs))
+    return pd.concat(lines) if lines else gpd.GeoSeries(crs=geoms.crs)
 
 def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width: float = 0.0, raise_on_invalid: bool = True) -> gpd.GeoDataFrame:
     """Snap a vector landscape to a common precision grid and check that it forms a valid polygonal coverage.
@@ -22,10 +92,7 @@ def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width:
     Returns:
         geopandas.GeoDataFrame: A snapped copy of gdf in the same CRS, keeping the original index of all polygons that remain.
     """
-    if gdf.crs is None:
-        warnings.warn('gdf has no CRS, so grid_size, gap_width and all metrics are taken to be in metres without any check.')
-    elif (unit := gdf.crs.axis_info[0].unit_name) not in ('metre', 'meter'):
-        warnings.warn(f'The CRS of gdf ({gdf.crs.name}) is in {unit}, not metres, so grid_size, gap_width and all metrics are in {unit} as well.')
+    _warn_if_not_metric(gdf, 'grid_size, gap_width and all metrics')
 
     out = gdf.copy()
     out.geometry = out.geometry.set_precision(grid_size)
@@ -47,38 +114,213 @@ def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width:
 def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_boundary: bool = False) -> float:
     """Calculate the Edge Density (ED) of a vectorised landscape, in metres of edge per hectare of landscape.
 
-    Edge is the boundary shared by two adjacent polygons of differing classes. Adjacency depends on the precision of the Polygon edges, as overlapping polygons are invalid in a landscape classification and gaps between polygons are treated as empty space (just like the outer boundary of the landscape). Cells with a NaN class value count as background and are not considered as contributing to the raw edge length, though their area do count toward the total landscape area.
+    Edge is the boundary shared by two adjacent polygons of differing classes; the boundary between two polygons of the same class is interior to their patch and is not edge, however the landscape happens to be cut into polygons. Each shared boundary is measured as the length of the intersection of the two polygons' boundaries, so a partially shared side (a T-junction) contributes only the part actually shared, and polygons meeting at a single point contribute nothing. Adjacency depends on the precision of the polygon edges, as overlapping polygons are invalid in a landscape classification and gaps between polygons are treated as empty space (just like the outer boundary of the landscape); run the landscape through validate_coverage first. Lengths and areas are taken in the unit of gdf.crs, which must therefore be metric. Polygons whose class is NaN count as background: their edges are excluded, but their area still counts towards the landscape total, which is the summed area of all polygons, gaps excluded.
 
     Args:
-        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons.
-        class_column (str): Name of the GeoDataFrame column containing the landscape class of each cell. Default: 'class'
-        count_boundary (bool): Whether the sides that face out of the landscape count as edge. Default: False
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        count_boundary (bool): Whether the parts of a classified polygon's boundary that face out of the landscape, or into a gap within it, count as edge. Default: False
 
     Returns:
         float: ED, which is 0 when the landscape holds no edge at all and grows without limit as its classes become more finely interspersed.
     """
-    pass
+    _warn_if_not_metric(gdf, 'edge lengths and areas')
+    classes = gdf[class_column].to_numpy()
+    classified = gdf[class_column].notna().to_numpy()
+    left, right, length = _shared_edges(gdf)
 
-def mean_patch_size():
-    pass
+    unlike = classified[left] & classified[right] & (classes[left] != classes[right])
+    edge_m = length[unlike].sum()
 
-def mean_shape_index():
-    pass
+    if count_boundary:
+        # whatever part of a classified polygon's boundary is shared with no other polygon, background or not, faces out of the landscape
+        shared = np.bincount(left, length, len(gdf)) + np.bincount(right, length, len(gdf))
+        edge_m += (gdf.geometry.length.to_numpy() - shared)[classified].sum()
 
-def patch_density():
-    pass
+    return float(edge_m / gdf.geometry.area.sum() * 10_000)
 
-def patches():
-    pass
+def mean_euclidean_nearest_neighbor_distance(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', point_adj: bool = False) -> float:
+    """Calculate the Mean Euclidean Nearest-Neighbour Distance (ENN_MN) of a vectorised landscape, in metres.
 
-def proportion():
-    pass
+    The nearest-neighbour distance of a patch is the shortest edge-to-edge distance from it to any other patch of the same class, as FRAGSTATS defines it, and ENN_MN is its unweighted mean over patches. Each patch is first merged from its polygons, so how the landscape happens to be cut into polygons does not matter. The grid modules measure edge to edge by default as well, between the outlines of the patches' cells, so that their results differ from these only by how the grid represents the landscape. Two patches of a class that touch only at a point, which are separate patches unless point_adj is given, are 0 apart. Distances are taken in the unit of gdf.crs, which must therefore be metric. Patches without another patch of their class have no nearest neighbour and are left out of the mean, as in FRAGSTATS. With class_value given only the patches of that class are averaged; otherwise every patch of every class is, each measured to the nearest patch of its own class. Polygons whose class is NaN count as background and form no patches.
 
-def shannon_diversity_index():
-    pass
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_value: The landscape class whose patches are averaged, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        point_adj (bool): Whether polygons touching at a single point count as adjacent (queen adjacency) rather than only those sharing an edge (rook adjacency). Default: False
 
-def perimeter_area_fractal_dimension():
-    pass
+    Returns:
+        float: ENN_MN in metres, which is small when the patches of each class lie close together and grows as they are spread further apart; NaN when no patch of the class has another patch of its class.
+    """
+    _warn_if_not_metric(gdf, 'nearest-neighbour distances')
+    ids = _patch_ids(gdf, class_value, class_column, point_adj)
+    if ids.empty:
+        return float('nan')
 
-def mean_euclidean_nearest_neighbor_distance():
-    pass
+    pids = ids.to_numpy(dtype=np.int64)
+    patch_geoms = gpd.GeoDataFrame({'pid': pids}, geometry=gdf.geometry[ids.index].to_numpy(), crs=gdf.crs).dissolve('pid').geometry
+    patch_class = gdf.loc[ids.index, class_column].groupby(pids).first()[patch_geoms.index]
+
+    lines = _nearest_same_class(patch_geoms, patch_class)
+    return float(lines.length.mean()) if len(lines) else float('nan')
+
+def mean_patch_size(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', point_adj: bool = False) -> float:
+    """Calculate the Mean Patch Size (MPS, FRAGSTATS AREA_MN) of a vectorised landscape, in hectares.
+
+    A patch is a maximal set of polygons of one class that are connected through shared edges or, with point_adj, also through shared points (see patches). The area of a patch is the summed area of its polygons, which unlike on a grid differs from polygon to polygon, and MPS is the mean of those areas; how the landscape happens to be cut into polygons therefore does not matter, only how its classes are arranged. Areas are taken in the unit of gdf.crs, which must therefore be metric. With class_value given only the patches of that class are averaged; otherwise every patch of every class is. Polygons whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_value: The landscape class whose patches are averaged, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        point_adj (bool): Whether polygons touching at a single point count as adjacent (queen adjacency) rather than only those sharing an edge (rook adjacency). Default: False
+
+    Returns:
+        float: MPS in hectares, which equals the mean polygon area when no two polygons of a class are adjacent and grows as patches coalesce; NaN when the landscape holds no patch of the class.
+    """
+    _warn_if_not_metric(gdf, 'patch areas')
+    ids = _patch_ids(gdf, class_value, class_column, point_adj)
+    if ids.empty:
+        return float('nan')
+    return float(gdf.geometry.area[ids.index].groupby(ids).sum().mean() / 10_000)
+
+def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', point_adj: bool = False) -> float:
+    """Calculate the Mean Shape Index (SHAPE_MN) of a vectorised landscape.
+
+    The shape index of a patch is its perimeter divided by the smallest perimeter a patch of its area could have, so that the most compact patch scores 1 and increasingly convoluted ones score higher. On a grid that minimum is set by the most compact arrangement of cells (see hexlm and sqlm); free of a grid, it is the circle of the same area, whose perimeter is 2 * sqrt(pi * area). Values are therefore not directly comparable with those of the grid modules: a polygonal patch never quite reaches 1, a square scoring 2 / sqrt(pi), about 1.128. The perimeter of a patch is the summed perimeter of its polygons, less twice every edge shared between two polygons of that patch, so how the landscape happens to be cut into polygons does not matter; it includes the boundary of any holes, and sides facing out of the landscape or into a gap always count, unlike in edge_density, because a truncated perimeter could otherwise fall below the minimum and yield an index under 1. Lengths and areas are taken in the unit of gdf.crs, which must therefore be metric. SHAPE_MN is the unweighted mean over patches; with class_value given only the patches of that class are averaged, otherwise every patch of every class is. Polygons whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_value: The landscape class whose patches are averaged, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        point_adj (bool): Whether polygons touching at a single point count as adjacent (queen adjacency) rather than only those sharing an edge (rook adjacency). Default: False
+
+    Returns:
+        float: SHAPE_MN, which approaches 1 when every patch is close to circular and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
+    """
+    _warn_if_not_metric(gdf, 'patch perimeters and areas')
+    ids = _patch_ids(gdf, class_value, class_column, point_adj)
+    if ids.empty:
+        return float('nan')
+    perimeter, area = _patch_perimeters_and_areas(gdf, ids)
+    return float((perimeter / (2 * np.sqrt(np.pi * area))).mean())
+
+def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', point_adj: bool = False) -> float:
+    """Calculate the Patch Density (PD) of a vectorised landscape, in patches per 100 hectares.
+
+    A patch is a maximal set of polygons of one class that are connected through shared edges or, with point_adj, also through shared points (see patches). PD is the number of patches divided by the landscape area, which is the summed area of all polygons, gaps excluded, as in edge_density; it is taken in the unit of gdf.crs, which must therefore be metric. As patches are counted rather than polygons, how the landscape happens to be cut into polygons does not matter, only how its classes are arranged. With class_value given only the patches of that class are counted, still over the whole landscape area as in FRAGSTATS; otherwise every patch of every class is. Polygons whose class is NaN count as background: they form no patches, but their area still counts towards the landscape total.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_value: The landscape class whose patches are counted, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        point_adj (bool): Whether polygons touching at a single point count as adjacent (queen adjacency) rather than only those sharing an edge (rook adjacency). Default: False
+
+    Returns:
+        float: PD, which is 0 when the landscape holds no patch of the class and is largest when no two polygons of the class are adjacent.
+    """
+    _warn_if_not_metric(gdf, 'landscape areas')
+    ids = _patch_ids(gdf, class_value, class_column, point_adj)
+    return float(ids.nunique() / gdf.geometry.area.sum() * 1_000_000)
+
+def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', point_adj: bool = False) -> pd.Series:
+    """Label the patches of a vectorised landscape.
+
+    A patch is a maximal set of polygons of one class that are connected through adjacency, i.e. a connected component of the graph whose edges join neighbouring polygons of the same class. Adjacency is taken from the geometries themselves, so the landscape must form a clean coverage in which neighbours share their edges exactly; run it through validate_coverage first, as a sliver of a gap splits a patch just as a real one does. By default two polygons neighbour each other only when they share an edge of positive length, the vector counterpart of rook adjacency; with point_adj, polygons meeting at a single vertex do too, the counterpart of queen adjacency (sqlm's eight_adj). As on a square grid, this choice can change the patch count drastically. Each row is treated as one indivisible unit, so a MultiPolygon is a single patch member even when its parts are not connected; explode such rows beforehand (gdf.explode()) if their parts should be labelled separately. Patch ids are arbitrary consecutive integers from 0. Polygons whose class is NaN count as background and are left unlabelled.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        point_adj (bool): Whether polygons touching at a single point count as adjacent (queen adjacency) rather than only those sharing an edge (rook adjacency). Default: False
+
+    Returns:
+        pandas.Series: The patch id of each polygon, aligned to gdf.index, of nullable integer dtype with <NA> for background polygons. Assign it to a column to inspect the patches on a map.
+    """
+    classes = gdf.loc[gdf[class_column].notna(), class_column].to_dict()
+
+    multipart = (gdf.geometry.count_geometries() > 1) & gdf[class_column].notna()
+    if multipart.any():
+        warnings.warn(f'{multipart.sum()} classified rows hold multipart geometries, whose parts all share one patch id whether or not they are connected. Explode gdf first to label them separately.')
+
+    neighbours = _polygon_neighbours(gdf, point_adj)
+
+    ids, n_patches = {}, 0
+    for seed in classes:
+        if seed in ids:
+            continue
+        ids[seed] = pid = n_patches
+        n_patches += 1
+        queue = deque([seed])
+        while queue:
+            label = queue.popleft()
+            for nb in neighbours[label]:
+                if nb not in ids and nb in classes and classes[nb] == classes[label]:
+                    ids[nb] = pid
+                    queue.append(nb)
+
+    return pd.Series(ids, dtype='Int64').reindex(gdf.index)
+
+def perimeter_area_fractal_dimension(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', min_patches: int = 10, point_adj: bool = False) -> float:
+    """Calculate the perimeter-area fractal dimension of the patches of a vectorised landscape (or a class within it), mirroring the PAFRAC metric in FRAGSTATS.
+
+    PAFRAC is 2 divided by the slope of the least-squares line obtained by regressing the natural logarithm of patch area on the natural logarithm of patch perimeter across patches, area being the dependent variable as in FRAGSTATS. Compact shapes, whose area grows with the square of their perimeter, give a slope of 2 and thus a PAFRAC of 1; shapes so convoluted that their area grows only in proportion to their perimeter give a slope of 1 and a PAFRAC of 2. Perimeter and area are those of mean_shape_index, so how the landscape happens to be cut into polygons does not matter; the perimeter includes the boundary of any holes, and sides facing out of the landscape or into a gap always count. Unlike on a grid, patches are free to take any perimeter for their area, so there are no lattice effects to speak of. The unit of length cancels out, as it only shifts the intercept of the line on the log scale and leaves its slope unchanged, but lengths and areas are taken in gdf.crs, which should therefore be an equal-area or at least a metric one suited to the study area. With class_value given only the patches of that class enter the regression; otherwise every patch of every class does. Polygons whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons, with adjacent patches sharing an exact polygon edge without gaps.
+        class_value: The landscape class whose patches enter the regression, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+        min_patches (int): Fewest patches the regression is fitted to; with fewer, the result is NaN. FRAGSTATS uses 10. Default: 10
+        point_adj (bool): Whether polygons touching at a single point count as adjacent (queen adjacency) rather than only those sharing an edge (rook adjacency). Default: False
+
+    Returns:
+        float: PAFRAC, which approaches 1 for patches of simple, compact shape and 2 for highly convoluted ones; NaN when there are fewer than min_patches patches of the class, or when every patch has the same perimeter, which leaves the slope undefined.
+    """
+    _warn_if_not_metric(gdf, 'patch perimeters and areas')
+    ids = _patch_ids(gdf, class_value, class_column, point_adj)
+    if ids.nunique() < max(min_patches, 1):
+        return float('nan')
+    perimeter, area = _patch_perimeters_and_areas(gdf, ids)
+
+    ln_perimeter, ln_area = np.log(perimeter.to_numpy()), np.log(area.to_numpy())
+    # perimeters are measured, not counted, so congruent patches may differ by rounding alone; the slope through such noise is meaningless
+    if np.ptp(ln_perimeter) < 1e-9:
+        return float('nan')
+
+    slope = np.polyfit(ln_perimeter, ln_area, 1)[0]
+    return float(2 / slope)
+
+def proportion(gdf: gpd.GeoDataFrame, class_value: int, class_column: str = 'class') -> float:
+    """Calculate the Proportion of Landscape (PLAND) held by one class of a vectorised landscape.
+
+    PLAND is the summed area of the polygons whose class is the given one, divided by the summed area of all classified polygons in the landscape. It is reported as a fraction rather than a percentage, so that it composes directly with the other proportional metrics here. Unlike on a grid, where the class of a cell is only the one most dominant within it, a polygon holds its class over all of its area, so PLAND is exact rather than an approximation that improves with resolution; but as polygons vary in size, it is weighted by area rather than taken from polygon counts. The unit of area cancels out, but areas are taken in gdf.crs, which should therefore be an equal-area or at least a metric one suited to the study area. Polygons whose class is NaN count as background and are excluded from the landscape total.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons.
+        class_value: The landscape class whose proportion is wanted, as it appears in class_column.
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+
+    Returns:
+        float: PLAND, which is 0 when the class is absent from the landscape and 1 when every classified polygon holds it.
+    """
+    _warn_if_not_metric(gdf, 'class areas')
+    classified = gdf[gdf[class_column].notna()]
+    area = classified.geometry.area
+    return float(area[classified[class_column] == class_value].sum() / area.sum())
+
+def shannon_diversity_index(gdf: gpd.GeoDataFrame, class_column: str = 'class') -> float:
+    """Calculate Shannon's Diversity Index (SHDI) of a vectorised landscape.
+
+    SHDI is minus the sum, across all classes, of the proportional abundance of each class multiplied by the natural logarithm of that proportion. Proportions are weighted by area rather than taken from polygon counts, as polygons vary in size; they are those of proportion, so the unit of area cancels out, but gdf.crs should still be an equal-area or at least a metric one suited to the study area. Polygons whose class is NaN count as background and are excluded from the landscape total.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified GeoDataFrame containing non-overlapping polygons.
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each polygon. Default: 'class'
+
+    Returns:
+        float: SHDI, which is 0 when the landscape holds a single class and grows without limit as classes become more numerous and their areas more evenly distributed.
+    """
+    _warn_if_not_metric(gdf, 'class areas')
+    areas = gdf.geometry.area.groupby(gdf[class_column]).sum()
+    proportions = areas[areas > 0] / areas.sum()
+    return float(-(proportions * np.log(proportions)).sum())
