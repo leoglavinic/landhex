@@ -3,13 +3,17 @@ This module generates uniform landscapes on 'classic' grids of square cells, mir
 """
 
 import math
+import warnings
 from collections import deque
 from collections.abc import Hashable
 from typing import Any
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 from shapely.geometry import Point, Polygon, box
+
+from z7py import get_cell_area_m2
 
 _ROOK = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _QUEEN = _ROOK + ((-1, -1), (-1, 1), (1, -1), (1, 1))
@@ -213,4 +217,48 @@ def stripes_phys(gdf: gpd.GeoDataFrame, n_classes: int, width: float, bearing: f
     joined = gpd.sjoin(centroids, stripes_gdf, how='left', predicate='within')
     result['class'] = joined['class'].fillna(0).astype(int)
 
+    return result
+
+def _warn_if_not_metric(gdf: gpd.GeoDataFrame, subject: str) -> None:
+    """Warn when gdf has no CRS or one not in metres, as subject (a plural noun phrase) is then measured in whatever unit it has."""
+    if gdf.crs is None:
+        warnings.warn(f'gdf has no CRS, so {subject} are taken to be in metres without any check.')
+    elif (unit := gdf.crs.axis_info[0].unit_name) not in ('metre', 'meter'):
+        warnings.warn(f'The CRS of gdf ({gdf.crs.name}) is in {unit}, not metres, so {subject} are in {unit} as well.')
+
+def _assign_majority(grid: gpd.GeoDataFrame, polygons: gpd.GeoDataFrame, class_column: str) -> pd.Series:
+    """Class of the polygons covering the largest share of each cell's area, as a Series indexed like grid, which must be in the CRS of polygons; NaN for cells no polygon overlaps. Unclassified (NaN) polygons compete as a class of their own, so a cell mostly covered by background stays background."""
+    cells = gpd.GeoDataFrame({'_cell': grid.index}, geometry=grid.geometry.to_numpy(), crs=grid.crs)
+    pieces = gpd.overlay(cells, polygons[[class_column, polygons.geometry.name]], how='intersection', keep_geom_type=True)
+    pieces['_area'] = pieces.area
+    area = pieces.groupby(['_cell', class_column], dropna=False)['_area'].sum().reset_index()
+    majority = area.loc[area.groupby('_cell')['_area'].idxmax()]
+    classes = pd.Series(majority[class_column].to_numpy(), index=majority['_cell'].to_numpy()).reindex(grid.index)
+    if pd.api.types.is_integer_dtype(polygons[class_column]):
+        classes = classes.astype('Int64')  # cells without a class would otherwise turn the integer classes into floats
+    return classes
+
+def from_polygons(gdf: gpd.GeoDataFrame, resolution: int, class_column: str) -> gpd.GeoDataFrame:
+    """Build a square grid covering the bounding box of a GeoDataFrame of classified polygons and classify its cells by the majority rule. Mirrors hexulm.from_polygons.
+
+    The cells have the area of an IGEO7 cell of the given resolution, as tabulated by z7py, and are laid out as by grid, except that each axis holds as many whole cells as it takes to cover the bounding box rather than the nearest number: the cells cover all of it, overhanging opposite edges equally by less than a cell in total. Each cell takes the class of the polygons covering the largest share of its area, summed per class; cells overlapping no polygon get no class (NaN, or pandas.NA for integer classes), and unclassified polygons compete as a class of their own. The grid is built in the CRS of gdf, which must therefore be metric for the cells to have the intended area.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified polygons.
+        resolution (int): The IGEO7 resolution whose cell area the square cells take, between 0 and 15.
+        class_column (str): Name of the gdf column containing the class of each polygon; the cells' classes are written to a column of the same name.
+
+    Returns:
+        geopandas.GeoDataFrame: The classified grid in the CRS of gdf, with integer 'row' and 'col' columns as produced by grid and a class_column containing each cell's majority class.
+    """
+    _warn_if_not_metric(gdf, 'the side lengths of the cells')
+    cell_size = get_cell_area_m2(resolution) ** 0.5  # side length of a square with the area of one IGEO7 cell
+    minx, miny, maxx, maxy = gdf.total_bounds
+    # whole cells enough to cover each axis (less a tolerance, so an exact fit gains no extra cell from rounding error), centred on the box
+    half_width = math.ceil((maxx - minx) / cell_size - 1e-9) * cell_size / 2
+    half_height = math.ceil((maxy - miny) / cell_size - 1e-9) * cell_size / 2
+    cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
+
+    result = grid((cx - half_width, cy - half_height, cx + half_width, cy + half_height), cell_size, gdf.crs)
+    result[class_column] = _assign_majority(result, gdf, class_column)
     return result
