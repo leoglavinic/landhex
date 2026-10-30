@@ -152,6 +152,33 @@ def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, clas
         for pid, n in n_cells.items()
     ]))
 
+def mean_shape_index_circle(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
+    """Calculate the Mean Shape Index (SHAPE_MN) of a square-grid landscape, normalised against the circle of the same area rather than the most compact polyomino.
+
+    The shape index of a patch is its perimeter P divided by the perimeter of the circle of its area A, 2 * sqrt(pi * A), which is the reference vectlm.mean_shape_index uses; the values are therefore directly comparable with those of vectlm, unlike those of mean_shape_index, whose lattice reference scores the most compact polyomino 1. P is the number of perimeter sides multiplied by the cell size and A the number of cells multiplied by its square, so the cell size cancels out and the index reduces to n_sides / (2 * sqrt(pi * n)): it is independent of cell size and CRS unit, and a single cell scores 2 / sqrt(pi), about 1.128, as a square polygon does in vectlm. No patch can reach 1, as no polyomino is a circle. A side is on the perimeter when the cell across it belongs to another patch, is background, or lies outside the landscape; perimeter is thus always a matter of sides, i.e. rook adjacency, while eight_adj only decides which cells belong to the same patch. Sides facing out of the landscape always count, as in mean_shape_index and vectlm.mean_shape_index. SHAPE_MN is the unweighted mean over patches; with class_value given only the patches of that class are averaged, otherwise every patch of every class is. Cells whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified square grid GeoDataFrame.
+        class_value: The landscape class whose patches are averaged, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each cell. Default: 'class'
+        eight_adj (bool): Whether diagonal cells count as adjacent (queen adjacency) rather than only side-sharing ones (rook adjacency). Default: False
+        row (str): Name of the GeoDataFrame column containing each cell's row number. Default: 'row'
+        col (str): Name of the GeoDataFrame column containing each cell's column number. Default: 'col'
+
+    Returns:
+        float: SHAPE_MN, which is at least 2 / sqrt(pi) for a single cell and lower only for larger near-circular patches, approaching 1 as they grow, and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
+    """
+    patch_of = _patch_ids(gdf, class_value, class_column, eight_adj, row, col).to_dict()
+    if not patch_of:
+        return float('nan')
+    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, row, col)
+    cell_size = _cell_size(gdf)
+
+    return float(np.mean([
+        n_boundary[pid] * cell_size / (2 * math.sqrt(math.pi * n * cell_size ** 2))
+        for pid, n in n_cells.items()
+    ]))
+
 def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Patch Density (PD) of a square-grid landscape, in patches per 100 hectares.
 

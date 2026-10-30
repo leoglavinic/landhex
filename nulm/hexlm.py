@@ -43,6 +43,17 @@ def _nearest_same_class(geoms: gpd.GeoSeries, classes: pd.Series) -> gpd.GeoSeri
         lines.append(gpd.GeoSeries(shapely.shortest_line(group.to_numpy()[src], group.to_numpy()[dst]), index=group.index[src], crs=geoms.crs))
     return pd.concat(lines) if lines else gpd.GeoSeries(crs=geoms.crs)
 
+def _geodesic_sides(cells: gpd.GeoDataFrame) -> tuple[float, dict, dict]:
+    """Total geodesic area (m²) of cells, which must be in longitude/latitude, along with the number of sides of each cell and its mean geodesic side length (m, its perimeter divided by its number of sides), as two dicts keyed by row label; all measured on the WGS84 authalic sphere."""
+    area_m2 = 0.0
+    n_sides, side_m = {}, {}
+    for label, geom in cells.geometry.items():
+        area, perimeter = _GEOD.geometry_area_perimeter(geom)
+        area_m2 += abs(area)
+        n_sides[label] = len(geom.exterior.coords) - 1
+        side_m[label] = perimeter / n_sides[label]
+    return area_m2, n_sides, side_m
+
 def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_boundary: bool = False, z7string: str = 'z7string') -> float:
     """Calculate the Edge Density (ED) of an IGEO7 landscape, in metres of edge per hectare of landscape.
 
@@ -59,14 +70,7 @@ def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_bound
     """
     neighbours = _dggs_neighbours(gdf, z7string)
     cells = gdf.to_crs(4326)
-
-    area_m2 = 0.0
-    n_sides, side_m = {}, {}
-    for label, geom in cells.geometry.items():
-        area, perimeter = _GEOD.geometry_area_perimeter(geom)
-        area_m2 += abs(area)
-        n_sides[label] = len(geom.exterior.coords) - 1
-        side_m[label] = perimeter / n_sides[label]
+    area_m2, n_sides, side_m = _geodesic_sides(cells)
 
     classes = cells.loc[cells[class_column].notna(), class_column].to_dict()
 
@@ -163,6 +167,38 @@ def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, clas
     # ceil(sqrt(m)) in integer arithmetic, as 12n - 3 is a perfect square for the exactly compact sizes 1, 7, 19, ...
     return float(np.mean([
         n_boundary[pid] / (2 * (math.isqrt(12 * n - 4) + 1))
+        for pid, n in n_cells.items()
+    ]))
+
+def mean_shape_index_circle(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', z7string: str = 'z7string') -> float:
+    """Calculate the Mean Shape Index (SHAPE_MN) of an IGEO7 landscape, normalised against the circle of the same area rather than the most compact polyhex.
+
+    The shape index of a patch is its perimeter P divided by the perimeter of the circle of its area A, 2 * sqrt(pi * A), which is the reference vectlm.mean_shape_index uses; the values are therefore directly comparable with those of vectlm, unlike those of mean_shape_index, whose lattice reference scores the most compact polyhex 1. P is measured in metres, as in edge_density: each perimeter side counts with the mean side length of the cell it belongs to (that cell's geodesic perimeter divided by its number of sides), which is immune to the imperfect tiling of DGGRID's cell polygons. A is the number of cells multiplied by the cell area of the resolution, taken from z7py's per-resolution table as in mean_patch_size. Both are therefore on the WGS84 authalic sphere, the surface IGEO7 is equal-area on, so no projection distortion enters the result. A single regular hexagon scores 6 * s / (2 * sqrt(pi * 3 * sqrt(3) / 2 * s²)), about 1.050, and no patch can reach 1, as no polyhex is a circle. A side is on the perimeter when the cell across it belongs to another patch, is background, or lies outside the landscape. Sides facing out of the landscape always count, as in mean_shape_index and vectlm.mean_shape_index. SHAPE_MN is the unweighted mean over patches; with class_value given only the patches of that class are averaged, otherwise every patch of every class is. Cells whose class is NaN count as background and form no patches.
+
+    Args:
+        gdf (geopandas.GeoDataFrame): The classified IGEO7 grid GeoDataFrame.
+        class_value: The landscape class whose patches are averaged, as it appears in class_column, or None for all classes. Default: None
+        class_column (str): Name of the GeoDataFrame column containing the landscape class of each cell. Default: 'class'
+        z7string (str): Name of the GeoDataFrame column containing the z7string representation of each cell in IGEO7. Default: 'z7string'
+
+    Returns:
+        float: SHAPE_MN, which is about 1.050 for a single cell and lower only for larger near-circular patches, approaching 1 as they grow, and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
+    """
+    patch_of = _patch_ids(gdf, class_value, class_column, z7string).to_dict()
+    if not patch_of:
+        return float('nan')
+    neighbours = _dggs_neighbours(gdf, z7string)
+    _, n_sides, side_m = _geodesic_sides(gdf.loc[list(patch_of)].to_crs(4326))
+
+    n_cells, perimeter_m = {}, {}
+    for label, pid in patch_of.items():
+        n_boundary = n_sides[label] - sum(patch_of.get(nb) == pid for nb in neighbours[label])
+        n_cells[pid] = n_cells.get(pid, 0) + 1
+        perimeter_m[pid] = perimeter_m.get(pid, 0.0) + n_boundary * side_m[label]
+
+    cell_area_m2 = get_cell_area_m2(get_z7string_resolution(gdf[z7string].iloc[0]))
+    return float(np.mean([
+        perimeter_m[pid] / (2 * math.sqrt(math.pi * n * cell_area_m2))
         for pid, n in n_cells.items()
     ]))
 
