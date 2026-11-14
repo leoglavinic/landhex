@@ -1,9 +1,12 @@
 """
 Module for calculation of common landscape metrics on IGEO7.
+
+Every function takes the grid as a GeoDataFrame or, for grids too large for one, as a hexulm.HexGrid (see hexulm.from_polygons(compact=True)), with the same results.
 """
 
 import math
 from collections import deque
+from functools import cached_property
 
 import geopandas as gpd
 import numpy as np
@@ -11,10 +14,103 @@ import pandas as pd
 import pyproj
 import shapely
 
-from hexulm import _dggs_neighbours, _spherical_centroids
+import _gridcore
+from hexulm import HexGrid, _dggs_neighbour_table, _dggs_neighbours, _neighbour_table_from_index, _spherical_centroids, _z7strings_to_index
 from z7py import get_cell_area_m2, get_z7string_resolution
 
 _GEOD = pyproj.Geod(a=6371007.181, b=6371007.181)  # WGS84 authalic sphere, the surface IGEO7 is equal-area on
+
+
+class _HexArrays:
+    """The arrays hexlm's functions work on, derived from an IGEO7 grid once and on first use: class codes, the DGGS neighbour table, patch ids, the rings of the cells in longitude/latitude and their geodesic measures. For a HexGrid they are kept with the grid; for a GeoDataFrame they are derived anew for every call, so that changes to the frame are always seen."""
+    def __init__(self, gdf, class_column: str, z7string: str):
+        self.gdf, self.class_column, self.z7string = gdf, class_column, z7string
+        self.compact = isinstance(gdf, HexGrid)
+        if self.compact:
+            _gridcore.check_class_column(gdf, class_column)
+            if z7string != gdf.z7string:
+                raise KeyError(f"The grid's Z7 strings are in {gdf.z7string!r}, not {z7string!r}.")
+            self.codes, self.uniques = gdf.codes, gdf.uniques
+        else:
+            self.codes, self.uniques = _gridcore.factorize_classes(gdf[class_column])
+        self.n = len(gdf)
+
+    def class_mask(self, class_value) -> np.ndarray:
+        """Which cells hold class_value, or are classified at all when it is None."""
+        if class_value is None:
+            return self.codes >= 0
+        if self.compact:
+            return self.codes == self.gdf.class_code(class_value)
+        return (self.gdf[self.class_column] == class_value).fillna(False).to_numpy(dtype=bool)
+
+    @cached_property
+    def nbr(self) -> np.ndarray:
+        if self.compact:
+            return _neighbour_table_from_index(_z7strings_to_index(self.gdf.z7))
+        return _dggs_neighbour_table(self.gdf, self.z7string)
+
+    @cached_property
+    def pid(self) -> np.ndarray:
+        return _gridcore.label_patches(self.codes, self.nbr)
+
+    @cached_property
+    def n_sides(self) -> np.ndarray | int:
+        if self.compact:
+            return 6
+        return shapely.get_num_coordinates(shapely.get_exterior_ring(self.gdf.geometry.to_numpy())) - 1
+
+    @cached_property
+    def geoms_4326(self) -> np.ndarray:
+        return self.gdf.geometry.to_crs(4326).to_numpy()
+
+    @cached_property
+    def geodesic(self) -> tuple[float, np.ndarray]:
+        """Total geodesic area (m²) of the cells and the mean geodesic side length (m) of each."""
+        if self.compact:
+            return _gridcore.geodesic_sides_chunked(self.gdf.lonlat)
+        return _gridcore.geodesic_sides(*_gridcore.exterior_coords(self.geoms_4326))
+
+    @cached_property
+    def lat_range(self) -> np.ndarray:
+        """(N, 2) smallest and largest latitude of each cell."""
+        if self.compact:
+            lat = self.gdf.lonlat[:, :, 1]
+            return np.column_stack([lat.min(axis=1), lat.max(axis=1)])
+        return shapely.bounds(self.geoms_4326)[:, [1, 3]]
+
+    @cached_property
+    def cell_area_m2(self) -> float:
+        if self.compact:
+            return get_cell_area_m2(self.gdf.resolution)
+        return get_cell_area_m2(get_z7string_resolution(self.gdf[self.z7string].iloc[0]))
+
+    def scaled_cells(self, idx: np.ndarray, scale: float) -> np.ndarray:
+        """Polygons of the cells at positions idx in longitude/latitude, longitude multiplied by scale."""
+        if self.compact:
+            return shapely.polygons(self.gdf.lonlat[idx] * [scale, 1])
+        return shapely.transform(self.geoms_4326[idx], lambda xy: xy * [scale, 1])
+
+    def centroids(self, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Spherical centroids (longitude, latitude) of the cells at positions idx."""
+        if self.compact:
+            return _gridcore.spherical_centroids(self.gdf.lonlat[idx])
+        return _spherical_centroids(gpd.GeoSeries(self.geoms_4326[idx], crs=4326))
+
+def _arrays(gdf, class_column: str, z7string: str) -> _HexArrays:
+    """The _HexArrays of gdf, kept with it if it is a HexGrid."""
+    if isinstance(gdf, HexGrid):
+        key = ('hexlm', class_column, z7string)
+        if key not in gdf._cache:
+            gdf._cache[key] = _HexArrays(gdf, class_column, z7string)
+        return gdf._cache[key]
+    return _HexArrays(gdf, class_column, z7string)
+
+def _patch_sizes(a: _HexArrays, class_value) -> tuple[np.ndarray, np.ndarray]:
+    """Number of cells and of perimeter sides of each patch of class_value (or of every class), in ascending patch id."""
+    keep = a.class_mask(class_value) & (a.pid >= 0)
+    if not keep.any():
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return _gridcore.patch_cells_and_sides(a.pid, a.nbr, a.n_sides, keep)
 
 def _patch_ids(gdf: gpd.GeoDataFrame, class_value: int | None, class_column: str, z7string: str = 'z7string') -> pd.Series:
     """Patch id of each cell of class_value, or of every classified cell when class_value is None, as a Series."""
@@ -68,25 +164,15 @@ def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_bound
     Returns:
         float: ED, which is 0 when the landscape holds no edge at all and grows without limit as its classes become more finely interspersed.
     """
-    neighbours = _dggs_neighbours(gdf, z7string)
-    cells = gdf.to_crs(4326)
-    area_m2, n_sides, side_m = _geodesic_sides(cells)
-
-    classes = cells.loc[cells[class_column].notna(), class_column].to_dict()
+    a = _arrays(gdf, class_column, z7string)
+    area_m2, side_m = a.geodesic
+    classified = a.codes >= 0
 
     # each shared side is reached from both of its cells, hence the halving
-    edge_m = sum(
-        side_m[label]
-        for label in classes
-        for nb in neighbours[label]
-        if nb in classes and classes[nb] != classes[label]
-    ) / 2
+    edge_m = float((_gridcore.unlike_sides(a.codes, a.nbr) * side_m).sum()) / 2
 
     if count_boundary:
-        edge_m += sum(
-            side_m[label] * (n_sides[label] - len(neighbours[label]))
-            for label in classes
-        )
+        edge_m += float((side_m * (a.n_sides - (a.nbr >= 0).sum(axis=1)))[classified].sum())
 
     return float(edge_m / area_m2 * 10_000)
 
@@ -105,23 +191,32 @@ def mean_euclidean_nearest_neighbor_distance(gdf: gpd.GeoDataFrame, class_value:
     Returns:
         float: ENN_MN in metres, which is small when the patches of each class lie close together and grows as they are spread further apart; NaN when no patch of the class has another patch of its class.
     """
-    ids = _patch_ids(gdf, class_value, class_column, z7string)
-    if ids.empty:
+    a = _arrays(gdf, class_column, z7string)
+    mask = a.class_mask(class_value)
+    if not mask.any():
         return float('nan')
 
-    cells = gdf.geometry[ids.index].to_crs(4326)
-    geoms = gpd.points_from_xy(*_spherical_centroids(cells)) if centroids else cells.to_numpy()
-    scale = math.cos(math.radians(cells.total_bounds[[1, 3]].mean()))
-    geoms = shapely.transform(np.asarray(geoms), lambda xy: xy * [scale, 1])
+    lat_range = a.lat_range[mask]
+    scale = math.cos(math.radians(np.array([lat_range[:, 0].min(), lat_range[:, 1].max()]).mean()))
+    if centroids:
+        # every cell of a patch, as the nearest centres need not lie on its outline
+        idx = np.flatnonzero(mask)
+        lons, lats = a.centroids(idx)
+        xy = np.column_stack([lons * scale, lats])
+        geoms, centres, radius = shapely.points(xy), xy, 0.0
+    else:
+        # the closest points of two patches lie on their outlines, so only cells with a side to another patch take part
+        idx = np.flatnonzero(mask & (_gridcore.same_patch_sides(a.pid, a.nbr) < a.n_sides))
+        geoms = a.scaled_cells(idx, scale)
+        centres, radii = _gridcore.polygon_centres(geoms)
+        radius = float(radii.max())
 
-    pids = ids.to_numpy(dtype=np.int64)
-    patch_geoms = gpd.GeoDataFrame({'pid': pids}, geometry=geoms).dissolve('pid').geometry
-    patch_class = gdf.loc[ids.index, class_column].groupby(pids).first()[patch_geoms.index]
-
-    lines = _nearest_same_class(patch_geoms, patch_class)
-    if lines.empty:
+    pids, first, second = _gridcore.nearest_other_patch(geoms, centres, radius, a.pid[idx], a.codes[idx])
+    if len(pids) == 0:
         return float('nan')
-    ends = shapely.get_coordinates(lines.to_numpy()).reshape(-1, 2, 2) / [scale, 1]
+    order = _gridcore.ordered_by_class_first_patch(pids, a.codes[idx][first])
+    lines = shapely.shortest_line(geoms[first[order]], geoms[second[order]])
+    ends = shapely.get_coordinates(lines).reshape(-1, 2, 2) / [scale, 1]
     _, _, dist = _GEOD.inv(ends[:, 0, 0], ends[:, 0, 1], ends[:, 1, 0], ends[:, 1, 1])
     return float(dist.mean())
 
@@ -139,11 +234,11 @@ def mean_patch_size(gdf: gpd.GeoDataFrame, class_value: int | None = None, class
     Returns:
         float: MPS in hectares, which equals the area of one cell when every patch is a single cell and grows as patches coalesce; NaN when the landscape holds no patch of the class.
     """
-    ids = _patch_ids(gdf, class_value, class_column, z7string)
-    if ids.empty:
+    a = _arrays(gdf, class_column, z7string)
+    n_cells, _ = _patch_sizes(a, class_value)
+    if len(n_cells) == 0:
         return float('nan')
-    cell_area_m2 = get_cell_area_m2(get_z7string_resolution(gdf[z7string].iloc[0]))
-    return float(ids.value_counts().mean() * cell_area_m2 / 10_000)
+    return float(n_cells.mean() * a.cell_area_m2 / 10_000)
 
 def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', z7string: str = 'z7string') -> float:
     """Calculate the Mean Shape Index (SHAPE_MN) of an IGEO7 landscape.
@@ -159,16 +254,12 @@ def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, clas
     Returns:
         float: SHAPE_MN, which is 1 when every patch is maximally compact and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
     """
-    patch_of = _patch_ids(gdf, class_value, class_column, z7string).to_dict()
-    if not patch_of:
+    n_cells, n_boundary = _patch_sizes(_arrays(gdf, class_column, z7string), class_value)
+    if len(n_cells) == 0:
         return float('nan')
-    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, z7string)
 
     # ceil(sqrt(m)) in integer arithmetic, as 12n - 3 is a perfect square for the exactly compact sizes 1, 7, 19, ...
-    return float(np.mean([
-        n_boundary[pid] / (2 * (math.isqrt(12 * n - 4) + 1))
-        for pid, n in n_cells.items()
-    ]))
+    return float(np.mean(n_boundary / (2 * (_gridcore.isqrt(12 * n_cells - 4) + 1))))
 
 def mean_shape_index_circle(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', z7string: str = 'z7string') -> float:
     """Calculate the Mean Shape Index (SHAPE_MN) of an IGEO7 landscape, normalised against the circle of the same area rather than the most compact polyhex.
@@ -184,23 +275,18 @@ def mean_shape_index_circle(gdf: gpd.GeoDataFrame, class_value: int | None = Non
     Returns:
         float: SHAPE_MN, which is about 1.050 for a single cell and lower only for larger near-circular patches, approaching 1 as they grow, and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
     """
-    patch_of = _patch_ids(gdf, class_value, class_column, z7string).to_dict()
-    if not patch_of:
+    a = _arrays(gdf, class_column, z7string)
+    keep = a.class_mask(class_value) & (a.pid >= 0)
+    if not keep.any():
         return float('nan')
-    neighbours = _dggs_neighbours(gdf, z7string)
-    _, n_sides, side_m = _geodesic_sides(gdf.loc[list(patch_of)].to_crs(4326))
+    _, side_m = a.geodesic
 
-    n_cells, perimeter_m = {}, {}
-    for label, pid in patch_of.items():
-        n_boundary = n_sides[label] - sum(patch_of.get(nb) == pid for nb in neighbours[label])
-        n_cells[pid] = n_cells.get(pid, 0) + 1
-        perimeter_m[pid] = perimeter_m.get(pid, 0.0) + n_boundary * side_m[label]
-
-    cell_area_m2 = get_cell_area_m2(get_z7string_resolution(gdf[z7string].iloc[0]))
-    return float(np.mean([
-        perimeter_m[pid] / (2 * math.sqrt(math.pi * n * cell_area_m2))
-        for pid, n in n_cells.items()
-    ]))
+    n_boundary = a.n_sides - _gridcore.same_patch_sides(a.pid, a.nbr)
+    n_patches = int(a.pid.max()) + 1
+    n_cells = np.bincount(a.pid[keep], minlength=n_patches)
+    perimeter_m = np.bincount(a.pid[keep], weights=(n_boundary * side_m)[keep], minlength=n_patches)
+    present = n_cells > 0
+    return float(np.mean(perimeter_m[present] / (2 * np.sqrt(np.pi * n_cells[present] * a.cell_area_m2))))
 
 def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', z7string: str = 'z7string') -> float:
     """Calculate the Patch Density (PD) of an IGEO7 landscape, in patches per 100 hectares.
@@ -216,9 +302,9 @@ def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_c
     Returns:
         float: PD, which is 0 when the landscape holds no patch of the class and is largest when every cell of the class is a patch of its own.
     """
-    ids = _patch_ids(gdf, class_value, class_column, z7string)
-    cell_area_m2 = get_cell_area_m2(get_z7string_resolution(gdf[z7string].iloc[0]))
-    return float(ids.nunique() / (len(gdf) * cell_area_m2) * 1_000_000)
+    a = _arrays(gdf, class_column, z7string)
+    n_patches = len(np.unique(a.pid[a.class_mask(class_value) & (a.pid >= 0)]))
+    return float(n_patches / (a.n * a.cell_area_m2) * 1_000_000)
 
 def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', z7string: str = 'z7string') -> pd.Series:
     """Label the patches of an IGEO7 landscape.
@@ -233,24 +319,9 @@ def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', z7string: str = 
     Returns:
         pandas.Series: The patch id of each cell, aligned to gdf.index, of nullable integer dtype with <NA> for background cells. Assign it to a column to inspect the patches on a map.
     """
-    neighbours = _dggs_neighbours(gdf, z7string)
-    classes = gdf.loc[gdf[class_column].notna(), class_column].to_dict()
-
-    ids, n_patches = {}, 0
-    for seed in classes:
-        if seed in ids:
-            continue
-        ids[seed] = pid = n_patches
-        n_patches += 1
-        queue = deque([seed])
-        while queue:
-            label = queue.popleft()
-            for nb in neighbours[label]:
-                if nb not in ids and nb in classes and classes[nb] == classes[label]:
-                    ids[nb] = pid
-                    queue.append(nb)
-
-    return pd.Series(ids, dtype='Int64').reindex(gdf.index)
+    pid = _arrays(gdf, class_column, z7string).pid
+    index = gdf.index if not isinstance(gdf, HexGrid) else pd.RangeIndex(len(gdf))
+    return pd.Series(pd.arrays.IntegerArray(np.where(pid >= 0, pid, 0), pid < 0), index=index)
 
 def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', z7string: str = 'z7string') -> float:
     """Calculate the Percentage of Like Adjacencies (PLADJ) of an IGEO7 landscape.
@@ -266,17 +337,8 @@ def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None =
     Returns:
         float: PLADJ, which is 0 when no two neighbouring cells of the class share it (a perfect checkerboard) and 1 when the class borders no other class; NaN when the class has no classified neighbours at all.
     """
-    neighbours = _dggs_neighbours(gdf, z7string)
-    classes = gdf.loc[gdf[class_column].notna(), class_column].to_dict()
-    cells = classes if class_value is None else [label for label, c in classes.items() if c == class_value]
-
-    like = total = 0
-    for label in cells:
-        for nb in neighbours[label]:
-            if nb in classes:
-                total += 1
-                like += classes[nb] == classes[label]
-
+    a = _arrays(gdf, class_column, z7string)
+    like, total = _gridcore.like_adjacencies(a.codes, a.nbr, a.class_mask(class_value))
     return float(like / total) if total else float('nan')
 
 def perimeter_area_fractal_dimension(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', min_patches: int = 10, z7string: str = 'z7string') -> float:
@@ -294,13 +356,12 @@ def perimeter_area_fractal_dimension(gdf: gpd.GeoDataFrame, class_value: int | N
     Returns:
         float: PAFRAC, which approaches 1 for patches of simple, compact shape and 2 for highly convoluted ones; NaN when there are fewer than min_patches patches of the class, or when every patch has the same perimeter, which leaves the slope undefined.
     """
-    patch_of = _patch_ids(gdf, class_value, class_column, z7string).to_dict()
-    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, z7string)
-    if not n_cells or len(n_cells) < min_patches:
+    n_cells, n_boundary = _patch_sizes(_arrays(gdf, class_column, z7string), class_value)
+    if len(n_cells) == 0 or len(n_cells) < min_patches:
         return float('nan')
 
-    ln_area = np.log([n_cells[pid] for pid in n_cells])
-    ln_perimeter = np.log([n_boundary[pid] for pid in n_cells])
+    ln_area = np.log(n_cells)
+    ln_perimeter = np.log(n_boundary)
     if np.ptp(ln_perimeter) == 0:
         return float('nan')
 

@@ -1,19 +1,94 @@
 """
 Module for calculation of common landscape metrics on 'classic' grids of square cells, mirroring hexlm for IGEO7.
+
+Every function takes the grid as a GeoDataFrame or, for grids too large for one, as a squlm.SquareGrid (see squlm.from_polygons(compact=True)), with the same results.
 """
 
 import math
 from collections import deque
+from functools import cached_property
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
 
-from squlm import _grid_neighbours
+import _gridcore
+from squlm import SquareGrid, _grid_neighbour_table, _grid_neighbours, _neighbour_table_from_rowcol
+
+
+class _SquareArrays:
+    """The arrays sqlm's functions work on, derived from a square grid once and on first use: class codes, the rook and queen neighbour tables and the patch ids under each. For a SquareGrid they are kept with the grid; for a GeoDataFrame they are derived anew for every call, so that changes to the frame are always seen."""
+    def __init__(self, gdf, class_column: str, row: str, col: str):
+        self.gdf, self.class_column, self.row, self.col = gdf, class_column, row, col
+        self.compact = isinstance(gdf, SquareGrid)
+        if self.compact:
+            _gridcore.check_class_column(gdf, class_column)
+            if (row, col) != (gdf.row, gdf.col):
+                raise KeyError(f"The grid's rows and columns are {gdf.row!r} and {gdf.col!r}, not {row!r} and {col!r}.")
+            self.codes, self.uniques = gdf.codes, gdf.uniques
+        else:
+            self.codes, self.uniques = _gridcore.factorize_classes(gdf[class_column])
+        self.n = len(gdf)
+        self._nbr, self._pid = {}, {}
+
+    def class_mask(self, class_value) -> np.ndarray:
+        """Which cells hold class_value, or are classified at all when it is None."""
+        if class_value is None:
+            return self.codes >= 0
+        if self.compact:
+            return self.codes == self.gdf.class_code(class_value)
+        return (self.gdf[self.class_column] == class_value).fillna(False).to_numpy(dtype=bool)
+
+    def nbr(self, eight_adj: bool) -> np.ndarray:
+        """The rook (or, with eight_adj, queen) neighbour table; its first four columns are always the rook neighbours."""
+        if eight_adj not in self._nbr:
+            if self.compact:
+                self._nbr[eight_adj] = _neighbour_table_from_rowcol(*self.gdf.rows_cols(), eight_adj)
+            else:
+                self._nbr[eight_adj] = _grid_neighbour_table(self.gdf, self.row, self.col, eight_adj)
+        return self._nbr[eight_adj]
+
+    def sides(self) -> np.ndarray:
+        """The rook neighbour table, the cells across each side (the first four columns of the queen table, if only that has been built)."""
+        if False not in self._nbr and True in self._nbr:
+            return self._nbr[True][:, :4]
+        return self.nbr(False)
+
+    def pid(self, eight_adj: bool) -> np.ndarray:
+        if eight_adj not in self._pid:
+            self._pid[eight_adj] = _gridcore.label_patches(self.codes, self.nbr(eight_adj))
+        return self._pid[eight_adj]
+
+    @cached_property
+    def cell_size(self) -> float:
+        return self.gdf.side if self.compact else _cell_size(self.gdf)
+
+    def cells(self, idx: np.ndarray) -> np.ndarray:
+        """Polygons of the cells at positions idx."""
+        return self.gdf.cells(idx) if self.compact else self.gdf.geometry.to_numpy()[idx]
+
+def _arrays(gdf, class_column: str, row: str, col: str) -> _SquareArrays:
+    """The _SquareArrays of gdf, kept with it if it is a SquareGrid."""
+    if isinstance(gdf, SquareGrid):
+        key = ('sqlm', class_column, row, col)
+        if key not in gdf._cache:
+            gdf._cache[key] = _SquareArrays(gdf, class_column, row, col)
+        return gdf._cache[key]
+    return _SquareArrays(gdf, class_column, row, col)
+
+def _patch_sizes(a: _SquareArrays, class_value, eight_adj: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Number of cells and of perimeter sides of each patch of class_value (or of every class), in ascending patch id; sides are always rook neighbours."""
+    pid = a.pid(eight_adj)
+    keep = a.class_mask(class_value) & (pid >= 0)
+    if not keep.any():
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return _gridcore.patch_cells_and_sides(pid, a.sides(), 4, keep)
 
 def _cell_size(gdf: gpd.GeoDataFrame) -> float:
     """Side length of a cell in the unit of gdf.crs, read off the first cell; every cell of a square grid is the same."""
+    if isinstance(gdf, SquareGrid):
+        return gdf.side
     minx, _, maxx, _ = gdf.geometry.iloc[0].bounds
     return maxx - minx
 
@@ -58,22 +133,17 @@ def edge_density(gdf: gpd.GeoDataFrame, class_column: str = 'class', count_bound
     Returns:
         float: ED, which is 0 when the landscape holds no edge at all and grows without limit as its classes become more finely interspersed.
     """
-    neighbours = _grid_neighbours(gdf, row, col, eight_adj=False)
-    classes = gdf.loc[gdf[class_column].notna(), class_column].to_dict()
-    cell_size = _cell_size(gdf)
+    a = _arrays(gdf, class_column, row, col)
+    sides = a.sides()
+    cell_size = a.cell_size
 
     # each shared side is reached from both of its cells, hence the halving
-    n_edges = sum(
-        1
-        for label in classes
-        for nb in neighbours[label]
-        if nb in classes and classes[nb] != classes[label]
-    ) / 2
+    n_edges = int(_gridcore.unlike_sides(a.codes, sides).sum()) / 2
 
     if count_boundary:
-        n_edges += sum(4 - len(neighbours[label]) for label in classes)
+        n_edges += int((4 - (sides >= 0).sum(axis=1))[a.codes >= 0].sum())
 
-    return float(n_edges * cell_size / (len(gdf) * cell_size ** 2) * 10_000)
+    return float(n_edges * cell_size / (a.n * cell_size ** 2) * 10_000)
 
 def mean_euclidean_nearest_neighbor_distance(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', centroids: bool = False, eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Mean Euclidean Nearest-Neighbour Distance (ENN_MN) of a square-grid landscape, in metres.
@@ -92,17 +162,30 @@ def mean_euclidean_nearest_neighbor_distance(gdf: gpd.GeoDataFrame, class_value:
     Returns:
         float: ENN_MN in metres, which is small when the patches of each class lie close together and grows as they are spread further apart; NaN when no patch of the class has another patch of its class.
     """
-    ids = _patch_ids(gdf, class_value, class_column, eight_adj, row, col)
-    if ids.empty:
+    a = _arrays(gdf, class_column, row, col)
+    pid = a.pid(eight_adj)
+    mask = a.class_mask(class_value)
+    if not mask.any():
         return float('nan')
 
-    pids = ids.to_numpy(dtype=np.int64)
-    cells = gdf.geometry[ids.index]
-    patch_geoms = gpd.GeoDataFrame({'pid': pids}, geometry=(cells.centroid if centroids else cells).to_numpy(), crs=gdf.crs).dissolve('pid').geometry
-    patch_class = gdf.loc[ids.index, class_column].groupby(pids).first()[patch_geoms.index]
+    if centroids:
+        # every cell of a patch, as the nearest centres need not lie on its outline
+        idx = np.flatnonzero(mask)
+        geoms = np.concatenate([shapely.centroid(a.cells(part)) for part in np.array_split(idx, max(1, len(idx) // 1_000_000))])
+        centres, radius = shapely.get_coordinates(geoms), 0.0
+    else:
+        # the closest points of two patches lie on their outlines, so only cells with a side to another patch take part
+        idx = np.flatnonzero(mask & (_gridcore.same_patch_sides(pid, a.sides()) < 4))
+        geoms = a.cells(idx)
+        centres, radii = _gridcore.polygon_centres(geoms)
+        radius = float(radii.max())
 
-    lines = _nearest_same_class(patch_geoms, patch_class)
-    return float(lines.length.mean()) if len(lines) else float('nan')
+    pids, first, second = _gridcore.nearest_other_patch(geoms, centres, radius, pid[idx], a.codes[idx])
+    if len(pids) == 0:
+        return float('nan')
+    order = _gridcore.ordered_by_class_first_patch(pids, a.codes[idx][first])
+    lines = shapely.shortest_line(geoms[first[order]], geoms[second[order]])
+    return float(pd.Series(shapely.length(lines)).mean())
 
 def mean_patch_size(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Mean Patch Size (MPS, FRAGSTATS AREA_MN) of a square-grid landscape, in hectares.
@@ -120,10 +203,11 @@ def mean_patch_size(gdf: gpd.GeoDataFrame, class_value: int | None = None, class
     Returns:
         float: MPS in hectares, which equals the area of one cell when every patch is a single cell and grows as patches coalesce; NaN when the landscape holds no patch of the class.
     """
-    ids = _patch_ids(gdf, class_value, class_column, eight_adj, row, col)
-    if ids.empty:
+    a = _arrays(gdf, class_column, row, col)
+    n_cells, _ = _patch_sizes(a, class_value, eight_adj)
+    if len(n_cells) == 0:
         return float('nan')
-    return float(ids.value_counts().mean() * _cell_size(gdf) ** 2 / 10_000)
+    return float(n_cells.mean() * a.cell_size ** 2 / 10_000)
 
 def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Mean Shape Index (SHAPE_MN) of a square-grid landscape.
@@ -141,16 +225,12 @@ def mean_shape_index(gdf: gpd.GeoDataFrame, class_value: int | None = None, clas
     Returns:
         float: SHAPE_MN, which is 1 when every patch is maximally compact and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
     """
-    patch_of = _patch_ids(gdf, class_value, class_column, eight_adj, row, col).to_dict()
-    if not patch_of:
+    n_cells, n_boundary = _patch_sizes(_arrays(gdf, class_column, row, col), class_value, eight_adj)
+    if len(n_cells) == 0:
         return float('nan')
-    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, row, col)
 
     # ceil(2 * sqrt(n)) = ceil(sqrt(4n)) in integer arithmetic, as 4n is a perfect square for the exactly compact sizes 1, 4, 9, ...
-    return float(np.mean([
-        n_boundary[pid] / (2 * (math.isqrt(4 * n - 1) + 1))
-        for pid, n in n_cells.items()
-    ]))
+    return float(np.mean(n_boundary / (2 * (_gridcore.isqrt(4 * n_cells - 1) + 1))))
 
 def mean_shape_index_circle(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Mean Shape Index (SHAPE_MN) of a square-grid landscape, normalised against the circle of the same area rather than the most compact polyomino.
@@ -168,16 +248,13 @@ def mean_shape_index_circle(gdf: gpd.GeoDataFrame, class_value: int | None = Non
     Returns:
         float: SHAPE_MN, which is at least 2 / sqrt(pi) for a single cell and lower only for larger near-circular patches, approaching 1 as they grow, and grows without limit as patches become more elongated or convoluted; NaN when the landscape holds no patch of the class.
     """
-    patch_of = _patch_ids(gdf, class_value, class_column, eight_adj, row, col).to_dict()
-    if not patch_of:
+    a = _arrays(gdf, class_column, row, col)
+    n_cells, n_boundary = _patch_sizes(a, class_value, eight_adj)
+    if len(n_cells) == 0:
         return float('nan')
-    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, row, col)
-    cell_size = _cell_size(gdf)
+    cell_size = a.cell_size
 
-    return float(np.mean([
-        n_boundary[pid] * cell_size / (2 * math.sqrt(math.pi * n * cell_size ** 2))
-        for pid, n in n_cells.items()
-    ]))
+    return float(np.mean(n_boundary * cell_size / (2 * np.sqrt(math.pi * n_cells * cell_size ** 2))))
 
 def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Patch Density (PD) of a square-grid landscape, in patches per 100 hectares.
@@ -195,8 +272,10 @@ def patch_density(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_c
     Returns:
         float: PD, which is 0 when the landscape holds no patch of the class and is largest when every cell of the class is a patch of its own.
     """
-    ids = _patch_ids(gdf, class_value, class_column, eight_adj, row, col)
-    return float(ids.nunique() / (len(gdf) * _cell_size(gdf) ** 2) * 1_000_000)
+    a = _arrays(gdf, class_column, row, col)
+    pid = a.pid(eight_adj)
+    n_patches = len(np.unique(pid[a.class_mask(class_value) & (pid >= 0)]))
+    return float(n_patches / (a.n * a.cell_size ** 2) * 1_000_000)
 
 def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> pd.Series:
     """Label the patches of a square-grid landscape. A patch is a maximal set of cells of one class that are connected through adjacency, i.e. a connected component of the graph whose edges join neighbouring cells of the same class. Whether only side-sharing cells (rook adjacency) or also diagonal ones (queen adjacency) neighbour each other is the one choice a square grid forces that a hexagonal grid does not, and it can change the patch count drastically: under queen adjacency each colour of a checkerboard is a single patch. Patch ids are arbitrary consecutive integers from 0. Cells whose class is NaN count as background and are left unlabelled.
@@ -213,24 +292,9 @@ def patches(gdf: gpd.GeoDataFrame, class_column: str = 'class', eight_adj: bool 
     Returns:
         pandas.Series: The patch id of each cell, aligned to gdf.index, of nullable integer dtype with <NA> for background cells. Assign it to a column to inspect the patches on a map.
     """
-    neighbours = _grid_neighbours(gdf, row, col, eight_adj)
-    classes = gdf.loc[gdf[class_column].notna(), class_column].to_dict()
-
-    ids, n_patches = {}, 0
-    for seed in classes:
-        if seed in ids:
-            continue
-        ids[seed] = pid = n_patches
-        n_patches += 1
-        queue = deque([seed])
-        while queue:
-            label = queue.popleft()
-            for nb in neighbours[label]:
-                if nb not in ids and nb in classes and classes[nb] == classes[label]:
-                    ids[nb] = pid
-                    queue.append(nb)
-
-    return pd.Series(ids, dtype='Int64').reindex(gdf.index)
+    pid = _arrays(gdf, class_column, row, col).pid(eight_adj)
+    index = gdf.index if not isinstance(gdf, SquareGrid) else pd.RangeIndex(len(gdf))
+    return pd.Series(pd.arrays.IntegerArray(np.where(pid >= 0, pid, 0), pid < 0), index=index)
 
 def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
     """Calculate the Percentage of Like Adjacencies (PLADJ) of a square-grid landscape. An adjacency is a pair of neighbouring cells, and it is a like adjacency when both hold the same class. PLADJ is the share of adjacencies that are like adjacencies, counted by the double-count method (each pair from both of its cells), which is what makes the class-level form well defined: with class_value given, it is the share of the adjacencies of cells of that class that lead to another cell of the same class; without it, it is the share across all classified cells. It is reported as a fraction rather than a percentage, as proportion is. FRAGSTATS counts only side-sharing pairs; eight_adj extends the count to diagonal pairs as well. Cells whose class is NaN count as background: adjacencies with them are excluded, as are the sides that face out of the landscape.
@@ -248,17 +312,8 @@ def percentage_like_adjacencies(gdf: gpd.GeoDataFrame, class_value: int | None =
     Returns:
         float: PLADJ, which is 0 when no two neighbouring cells of the class share it (a rook checkerboard) and 1 when the class borders no other class; NaN when the class has no classified neighbours at all.
     """
-    neighbours = _grid_neighbours(gdf, row, col, eight_adj)
-    classes = gdf.loc[gdf[class_column].notna(), class_column].to_dict()
-    cells = classes if class_value is None else [label for label, c in classes.items() if c == class_value]
-
-    like = total = 0
-    for label in cells:
-        for nb in neighbours[label]:
-            if nb in classes:
-                total += 1
-                like += classes[nb] == classes[label]
-
+    a = _arrays(gdf, class_column, row, col)
+    like, total = _gridcore.like_adjacencies(a.codes, a.nbr(eight_adj), a.class_mask(class_value))
     return float(like / total) if total else float('nan')
 
 def perimeter_area_fractal_dimension(gdf: gpd.GeoDataFrame, class_value: int | None = None, class_column: str = 'class', min_patches: int = 10, eight_adj: bool = False, row: str = 'row', col: str = 'col') -> float:
@@ -278,13 +333,12 @@ def perimeter_area_fractal_dimension(gdf: gpd.GeoDataFrame, class_value: int | N
     Returns:
         float: PAFRAC, which approaches 1 for patches of simple, compact shape and 2 for highly convoluted ones; NaN when there are fewer than min_patches patches of the class, or when every patch has the same perimeter, which leaves the slope undefined.
     """
-    patch_of = _patch_ids(gdf, class_value, class_column, eight_adj, row, col).to_dict()
-    n_cells, n_boundary = _patch_cells_and_sides(gdf, patch_of, row, col)
-    if not n_cells or len(n_cells) < min_patches:
+    n_cells, n_boundary = _patch_sizes(_arrays(gdf, class_column, row, col), class_value, eight_adj)
+    if len(n_cells) == 0 or len(n_cells) < min_patches:
         return float('nan')
 
-    ln_area = np.log([n_cells[pid] for pid in n_cells])
-    ln_perimeter = np.log([n_boundary[pid] for pid in n_cells])
+    ln_area = np.log(n_cells)
+    ln_perimeter = np.log(n_boundary)
     if np.ptp(ln_perimeter) == 0:
         return float('nan')
 

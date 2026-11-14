@@ -11,24 +11,43 @@ from typing import Any
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyproj
+import shapely
 from shapely.geometry import Point, Polygon, box
 
+import _gridcore
 from z7py import get_cell_area_m2
 
 _ROOK = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _QUEEN = _ROOK + ((-1, -1), (-1, 1), (1, -1), (1, 1))
 
+def _neighbour_table_from_rowcol(rows: np.ndarray, cols: np.ndarray, eight_adj: bool) -> np.ndarray:
+    """(N, 4) int32 table of the row positions of each cell's rook neighbours, in the order of _ROOK, or (N, 8) of its queen neighbours, in the order of _QUEEN (the rook ones first); -1 where a neighbour is not present. Where two cells share a row and column, the later one is found, as a dict built in row order keeps it."""
+    rows, cols = np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)
+    offsets = _QUEEN if eight_adj else _ROOK
+    if len(rows) == 0:
+        return np.empty((0, len(offsets)), dtype=np.int32)
+    r = rows - rows.min() + 1
+    c = cols - cols.min() + 1
+    pos = np.full((int(r.max()) + 2, int(c.max()) + 2), -1, dtype=np.int32)
+    pos[r, c] = np.arange(len(r), dtype=np.int32)
+    return np.stack([pos[r + dr, c + dc] for dr, dc in offsets], axis=1)
+
+def _grid_neighbour_table(gdf: gpd.GeoDataFrame, row: str, col: str, eight_adj: bool) -> np.ndarray:
+    """(N, 4) int32 table of the row positions (not labels) of each cell's rook neighbours in gdf, or (N, 8) of its queen neighbours with eight_adj, the rook ones first; -1 where a neighbour is not present. The same neighbours as _grid_neighbours."""
+    return _neighbour_table_from_rowcol(gdf[row].to_numpy(), gdf[col].to_numpy(), eight_adj)
+
 def _grid_neighbours(gdf: gpd.GeoDataFrame, row: str, col: str, eight_adj: bool) -> dict[Hashable, set[Hashable]]:
     """Map each gdf row label to the set of other row labels that are rook (or, with eight_adj, queen) neighbours, restricted to cells actually present in gdf."""
-    rowcol_to_label = {rc: label for label, rc in zip(gdf.index, zip(gdf[row], gdf[col]))}
-    offsets = _QUEEN if eight_adj else _ROOK
+    labels = list(gdf.index)
+    table = _grid_neighbour_table(gdf, row, col, eight_adj)
+    # a cell sharing its row and column with a later one is shadowed by it, as in a dict built in row order
+    rows, cols = gdf[row].to_numpy(), gdf[col].to_numpy()
+    shadowed = pd.DataFrame({'r': rows, 'c': cols}).duplicated(keep='last').to_numpy() if len(gdf) else np.zeros(0, dtype=bool)
     return {
-        label: {
-            rowcol_to_label[(r + dr, c + dc)]
-            for dr, dc in offsets
-            if (r + dr, c + dc) in rowcol_to_label
-        }
-        for (r, c), label in rowcol_to_label.items()
+        labels[i]: {labels[j] for j in nbrs if j >= 0}
+        for i, nbrs in enumerate(table.tolist())
+        if not shadowed[i]
     }
 
 def _label_for_point(gdf: gpd.GeoDataFrame, start: Point | tuple[float, float]) -> Hashable:
@@ -54,17 +73,18 @@ def grid(bounds: tuple[float, float, float, float], cell_size: float, crs: Any, 
     Returns:
         geopandas.GeoDataFrame: The grid, one square cell per row, with integer row and col columns.
     """
+    n_rows, n_cols, x0, y0 = _grid_layout(bounds, cell_size)
+    rows, cols = (idx.ravel() for idx in np.indices((n_rows, n_cols)))
+    geometry = shapely.box(x0 + cols * cell_size, y0 + rows * cell_size, x0 + (cols + 1) * cell_size, y0 + (rows + 1) * cell_size)
+    return gpd.GeoDataFrame({row: rows, col: cols}, geometry=geometry, crs=crs)
+
+def _grid_layout(bounds: tuple[float, float, float, float], cell_size: float) -> tuple[int, int, float, float]:
+    """Number of rows and columns and the lower left corner (x0, y0) of the grid laid out by grid."""
     minx, miny, maxx, maxy = bounds
     n_rows, n_cols = round((maxy - miny) / cell_size), round((maxx - minx) / cell_size)
     x0 = minx + ((maxx - minx) - n_cols * cell_size) / 2
     y0 = miny + ((maxy - miny) - n_rows * cell_size) / 2
-
-    rows, cols = (idx.ravel() for idx in np.indices((n_rows, n_cols)))
-    geometry = [
-        box(x0 + c * cell_size, y0 + r * cell_size, x0 + (c + 1) * cell_size, y0 + (r + 1) * cell_size)
-        for r, c in zip(rows, cols)
-    ]
-    return gpd.GeoDataFrame({row: rows, col: cols}, geometry=geometry, crs=crs)
+    return n_rows, n_cols, x0, y0
 
 def checkerboard(gdf: gpd.GeoDataFrame, row: str = 'row', col: str = 'col') -> gpd.GeoDataFrame:
     """Populate a square-grid dataframe with two landscape classes (0, 1) in a regular checkerboard pattern.
@@ -227,29 +247,130 @@ def _warn_if_not_metric(gdf: gpd.GeoDataFrame, subject: str) -> None:
         warnings.warn(f'The CRS of gdf ({gdf.crs.name}) is in {unit}, not metres, so {subject} are in {unit} as well.')
 
 def _assign_majority(grid: gpd.GeoDataFrame, polygons: gpd.GeoDataFrame, class_column: str) -> pd.Series:
-    """Class of the polygons covering the largest share of each cell's area, as a Series indexed like grid, which must be in the CRS of polygons; NaN for cells no polygon overlaps. Unclassified (NaN) polygons compete as a class of their own, so a cell mostly covered by background stays background."""
-    cells = gpd.GeoDataFrame({'_cell': grid.index}, geometry=grid.geometry.to_numpy(), crs=grid.crs)
-    pieces = gpd.overlay(cells, polygons[[class_column, polygons.geometry.name]], how='intersection', keep_geom_type=True)
-    pieces['_area'] = pieces.area
-    area = pieces.groupby(['_cell', class_column], dropna=False)['_area'].sum().reset_index()
-    majority = area.loc[area.groupby('_cell')['_area'].idxmax()]
-    classes = pd.Series(majority[class_column].to_numpy(), index=majority['_cell'].to_numpy()).reindex(grid.index)
-    if pd.api.types.is_integer_dtype(polygons[class_column]):
-        classes = classes.astype('Int64')  # cells without a class would otherwise turn the integer classes into floats
-    return classes
+    """Class of the polygons covering the largest share of each cell's area, as a Series indexed like grid, which must be in the CRS of polygons; NaN for cells no polygon overlaps. Unclassified (NaN) polygons compete as a class of their own, so a cell mostly covered by background stays background. Ties go to the class that sorts first, unclassified polygons last."""
+    return _gridcore.assign_majority(grid, polygons, class_column)
 
-def from_polygons(gdf: gpd.GeoDataFrame, resolution: int, class_column: str) -> gpd.GeoDataFrame:
+class SquareGrid(_gridcore.CompactGrid):
+    """A classified square grid held as its layout and an array of classes rather than as a GeoDataFrame, for grids too large for one; sqlm's functions accept it in place of a GeoDataFrame.
+
+    The cells are those grid lays out for the same rows, columns, corner and cell size, in the same row-major order (rows counted from the bottom); each cell's class is a code into the sorted unique classes (-1 for no class). Adjacency and patches are computed once, on first use by sqlm, and kept with the grid, which is therefore not meant to be modified. grid[class_column], grid[row] and grid[col] give the columns as Series; to_geodataframe() and to_parquet() give the GeoDataFrame that from_polygons(compact=False) would return, and the GeoParquet file its to_parquet() would write.
+    """
+    def __init__(self, n_rows: int, n_cols: int, x0: float, y0: float, cell_size: float, crs, codes: np.ndarray, uniques: pd.Index, class_column: str, row: str = 'row', col: str = 'col'):
+        super().__init__(codes, uniques, class_column)
+        self.n_rows, self.n_cols, self.x0, self.y0, self.cell_size = int(n_rows), int(n_cols), x0, y0, cell_size
+        self.crs = None if crs is None else pyproj.CRS.from_user_input(crs)
+        self.row, self.col = row, col
+        if len(self.codes) != self.n_rows * self.n_cols:
+            raise ValueError("A SquareGrid holds one class code per cell.")
+
+    def _columns(self) -> list[str]:
+        return [self.row, self.col, 'geometry', self.class_column]
+
+    def rows_cols(self, idx: np.ndarray | slice = slice(None)) -> tuple[np.ndarray, np.ndarray]:
+        """Row and column (int64) of the cells at positions idx."""
+        positions = np.arange(len(self), dtype=np.int64)[idx]
+        return positions // self.n_cols, positions % self.n_cols
+
+    def __getitem__(self, column: str) -> pd.Series:
+        if column in (self.row, self.col):
+            rows, cols = self.rows_cols()
+            return pd.Series(rows if column == self.row else cols, name=column)
+        return super().__getitem__(column)
+
+    def cell_bounds(self, idx: np.ndarray | slice = slice(None)) -> np.ndarray:
+        """(n, 4) bounds of the cells at positions idx, exactly as grid computes them."""
+        rows, cols = self.rows_cols(idx)
+        s = self.cell_size
+        return np.column_stack([self.x0 + cols * s, self.y0 + rows * s, self.x0 + (cols + 1) * s, self.y0 + (rows + 1) * s])
+
+    def cells(self, idx: np.ndarray | slice = slice(None)) -> np.ndarray:
+        """The polygons of the cells at positions idx, identical to grid's."""
+        b = self.cell_bounds(idx)
+        return shapely.box(b[:, 0], b[:, 1], b[:, 2], b[:, 3])
+
+    def rings(self, idx: np.ndarray | slice = slice(None)) -> np.ndarray:
+        """(n, 5, 2) closed rings of the cells at positions idx, in the vertex order of shapely.box."""
+        b = self.cell_bounds(idx)
+        x0, y0, x1, y1 = b[:, 0], b[:, 1], b[:, 2], b[:, 3]
+        return np.stack([np.stack([x1, y0], 1), np.stack([x1, y1], 1), np.stack([x0, y1], 1), np.stack([x0, y0], 1), np.stack([x1, y0], 1)], axis=1)
+
+    @property
+    def side(self) -> float:
+        """Side length of a cell as sqlm has always read it off a cell's bounds, (x0 + cell_size) - x0, which may differ from cell_size in the last bits."""
+        return (self.x0 + 1 * self.cell_size) - (self.x0 + 0 * self.cell_size)
+
+    @property
+    def total_bounds(self) -> np.ndarray:
+        if len(self) == 0:
+            return np.full(4, np.nan)
+        first, last = self.cell_bounds(np.array([0])), self.cell_bounds(np.array([len(self) - 1]))
+        return np.array([first[0, 0], first[0, 1], last[0, 2], last[0, 3]])
+
+    def to_geodataframe(self) -> gpd.GeoDataFrame:
+        """The grid as a GeoDataFrame, as from_polygons(compact=False) returns it."""
+        rows, cols = self.rows_cols()
+        result = gpd.GeoDataFrame({self.row: rows, self.col: cols}, geometry=self.cells(), crs=self.crs)
+        result[self.class_column] = self.classes().array
+        return result
+
+    def to_parquet(self, path, chunk: int = 1 << 20) -> None:
+        """Write the grid to a GeoParquet file, chunk rows at a time; the file is the same as to_geodataframe().to_parquet(path) writes."""
+        import pyarrow as pa
+        first = int(np.argmax(self.codes >= 0)) if len(self) else 0
+        rows, cols = self.rows_cols(np.array([first]))
+        template = gpd.GeoDataFrame({self.row: rows, self.col: cols}, geometry=self.cells(np.array([first])), crs=self.crs)
+        template[self.class_column] = self.classes().iloc[[first]].reset_index(drop=True).array
+        schema = _gridcore.geoparquet_schema(template, len(self), self.total_bounds)
+        types = [schema.field(name).type for name in schema.names]
+
+        def columns(start, stop):
+            rows, cols = self.rows_cols(slice(start, stop))
+            return [
+                pa.array(rows, type=types[0]),
+                pa.array(cols, type=types[1]),
+                _gridcore.wkb_polygons(self.rings(slice(start, stop)), str(types[2]).startswith('large_')),
+                _gridcore.class_array(self.codes[start:stop], self.uniques, types[3]),
+            ]
+        _gridcore.write_geoparquet(path, schema, len(self), columns, chunk)
+
+    @classmethod
+    def read_parquet(cls, path, class_column: str, cell_size: float, row: str = 'row', col: str = 'col') -> 'SquareGrid':
+        """Read a grid written by to_parquet (or by GeoDataFrame.to_parquet from from_polygons' result) back into a SquareGrid. The cell size cannot be read back exactly from the coordinates, so it must be given, e.g. get_cell_area_m2(resolution) ** 0.5 for a grid from from_polygons; it is checked against the first cell."""
+        import json
+        import pyarrow.parquet as pq
+        file = pq.ParquetFile(path)
+        table = file.read(columns=[row, col, class_column])
+        rows, cols = table.column(row).to_numpy(), table.column(col).to_numpy()
+        n_rows, n_cols = (int(rows.max()) + 1, int(cols.max()) + 1) if len(rows) else (0, 0)
+        expected_rows, expected_cols = np.divmod(np.arange(n_rows * n_cols, dtype=np.int64), max(n_cols, 1))
+        if len(rows) == 0 or len(rows) != n_rows * n_cols or not (np.array_equal(rows, expected_rows) and np.array_equal(cols, expected_cols)):
+            raise ValueError("The file does not hold a complete grid in row-major order, as from_polygons writes it.")
+        geo = json.loads(file.schema_arrow.metadata[b'geo'])
+        column = geo['primary_column']
+        x0, y0, maxx, maxy = shapely.from_wkb(file.read_row_group(0, columns=[column]).column(column)[0].as_py()).bounds  # only the first cell's
+        if (x0 + 1 * cell_size, y0 + 1 * cell_size) != (maxx, maxy):
+            raise ValueError(f"cell_size {cell_size!r} does not reproduce the grid's first cell.")
+        crs = geo['columns'][column].get('crs')
+        crs = pyproj.CRS.from_json_dict(crs) if crs else None
+        codes, uniques = _gridcore.factorize_classes(table.column(class_column).to_pandas())
+        return cls(n_rows, n_cols, x0, y0, cell_size, crs, codes, uniques, class_column, row, col)
+
+def from_polygons(gdf: gpd.GeoDataFrame, resolution: int, class_column: str, compact: bool = False, chunk_rows: int = 256) -> gpd.GeoDataFrame | SquareGrid:
     """Build a square grid covering the bounding box of a GeoDataFrame of classified polygons and classify its cells by the majority rule. Mirrors hexulm.from_polygons.
 
     The cells have the area of an IGEO7 cell of the given resolution, as tabulated by z7py, and are laid out as by grid, except that each axis holds as many whole cells as it takes to cover the bounding box rather than the nearest number: the cells cover all of it, overhanging opposite edges equally by less than a cell in total. Each cell takes the class of the polygons covering the largest share of its area, summed per class; cells overlapping no polygon get no class (NaN, or pandas.NA for integer classes), and unclassified polygons compete as a class of their own. The grid is built in the CRS of gdf, which must therefore be metric for the cells to have the intended area.
+
+    Large grids (millions of cells) do not fit in memory as a GeoDataFrame; with compact, the grid is returned as a SquareGrid instead, classified chunk_rows rows at a time, which every function of sqlm accepts.
 
     Args:
         gdf (geopandas.GeoDataFrame): The classified polygons.
         resolution (int): The IGEO7 resolution whose cell area the square cells take, between 0 and 15.
         class_column (str): Name of the gdf column containing the class of each polygon; the cells' classes are written to a column of the same name.
+        compact (bool): Whether to return a SquareGrid rather than a GeoDataFrame. Default: False
+        chunk_rows (int): Number of grid rows classified at a time with compact. Default: 256
 
     Returns:
-        geopandas.GeoDataFrame: The classified grid in the CRS of gdf, with integer 'row' and 'col' columns as produced by grid and a class_column containing each cell's majority class.
+        geopandas.GeoDataFrame | SquareGrid: The classified grid in the CRS of gdf, with integer 'row' and 'col' columns as produced by grid and a class_column containing each cell's majority class; a SquareGrid holding the same with compact.
     """
     _warn_if_not_metric(gdf, 'the side lengths of the cells')
     cell_size = get_cell_area_m2(resolution) ** 0.5  # side length of a square with the area of one IGEO7 cell
@@ -258,7 +379,27 @@ def from_polygons(gdf: gpd.GeoDataFrame, resolution: int, class_column: str) -> 
     half_width = math.ceil((maxx - minx) / cell_size - 1e-9) * cell_size / 2
     half_height = math.ceil((maxy - miny) / cell_size - 1e-9) * cell_size / 2
     cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
+    bounds = (cx - half_width, cy - half_height, cx + half_width, cy + half_height)
 
-    result = grid((cx - half_width, cy - half_height, cx + half_width, cy + half_height), cell_size, gdf.crs)
-    result[class_column] = _assign_majority(result, gdf, class_column)
+    if not compact:
+        result = grid(bounds, cell_size, gdf.crs)
+        result[class_column] = _assign_majority(result, gdf, class_column)
+        return result
+
+    n_rows, n_cols, x0, y0 = _grid_layout(bounds, cell_size)
+    geoms, pcodes, uniques = _gridcore.prepare_polygons(gdf, class_column)
+    n_codes = len(uniques) + 1
+    result = SquareGrid(n_rows, n_cols, x0, y0, cell_size, gdf.crs, np.full(n_rows * n_cols, -1, dtype=np.int32), uniques, class_column)
+    if len(result) and len(geoms):
+        extent = (x0, y0, x0 + n_cols * cell_size, y0 + n_rows * cell_size)
+        classifier = _gridcore.MajorityClassifier(geoms, pcodes, n_codes, extent, cell_size / 2)
+        close_pos = []
+        for start in range(0, len(result), chunk_rows * n_cols):
+            span = np.arange(start, min(start + chunk_rows * n_cols, len(result)))
+            found, close = classifier.classify(result.cell_bounds(span), lambda idx: result.cells(span[idx]))
+            found[found == n_codes - 1] = -1  # unclassified polygons won
+            result.codes[span] = found
+            close_pos.append(span[close])
+        close_pos = np.concatenate(close_pos)
+        _gridcore.resolve_close(result.codes, close_pos, result.cells(close_pos), gdf.crs, gdf, class_column, uniques)
     return result
