@@ -142,12 +142,17 @@ def _region_at_least(generator: contourpy.ContourGenerator, tau: float, z_max: f
 
 def _off_plateaus(taus: np.ndarray, Z: np.ndarray) -> np.ndarray:
     """Thresholds moved off plateau values of the sampled field: a threshold equal to a value taken by more than one sample (a flat region, as in randomClusterNN's piecewise-constant lattice) would be contoured along the plateau itself, giving degenerate regions that touch at single points. It is lowered to the midpoint with the next lower sampled value, so the plateau stays in the upper class and the contour runs through the ramp around it."""
-    values, counts = np.unique(Z, return_counts=True)
+    # The linear interpolation reproduces a plateau's value only up to rounding, so samples within a tolerance of the threshold count as
+    # the plateau, and the threshold moves to the midpoint with the first value below that tolerance; with exact equality, the "next lower
+    # value" was the plateau itself one rounding step down, the midpoint rounded back onto the plateau, and the contours ran along it.
+    values = np.unique(Z)
+    tol = 1e-9 * float(values[-1] - values[0]) if len(values) else 0.0
     out = np.array(taus, dtype=float)
     for i, tau in enumerate(out):
-        j = np.searchsorted(values, tau)
-        if 0 < j < len(values) and values[j] == tau and counts[j] > 1:
-            out[i] = (values[j - 1] + tau) / 2
+        on_plateau = np.count_nonzero(np.abs(Z - tau) <= tol) > 1
+        below = np.searchsorted(values, tau - tol, side='left')  # values[below - 1] is the largest value below the tolerance
+        if on_plateau and below > 0:
+            out[i] = (values[below - 1] + tau) / 2
     return out
 
 
