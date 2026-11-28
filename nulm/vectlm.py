@@ -76,10 +76,79 @@ def _nearest_same_class(geoms: gpd.GeoSeries, classes: pd.Series) -> gpd.GeoSeri
         lines.append(gpd.GeoSeries(shapely.shortest_line(group.to_numpy()[src], group.to_numpy()[dst]), index=group.index[src], crs=geoms.crs))
     return pd.concat(lines) if lines else gpd.GeoSeries(crs=geoms.crs)
 
-def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width: float = 0.0, raise_on_invalid: bool = True) -> gpd.GeoDataFrame:
-    """Snap a vector landscape to a common precision grid and check that it forms a valid polygonal coverage.
+def _overlapping_pairs(geoms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Positions of each pair of polygons whose interiors intersect (they overlap, or one contains the other), each pair once."""
+    tree = shapely.STRtree(geoms)
+    pairs = [tree.query(geoms, predicate=predicate) for predicate in ('overlaps', 'contains')]
+    left, right = np.concatenate([p[0] for p in pairs]), np.concatenate([p[1] for p in pairs])
+    left, right = np.minimum(left, right), np.maximum(left, right)
+    keep = left != right
+    unique = np.unique(np.column_stack([left[keep], right[keep]]), axis=0)
+    return unique[:, 0], unique[:, 1]
+
+def _renode(geoms: np.ndarray, members: np.ndarray, rank: np.ndarray, grid_size: float) -> np.ndarray:
+    """New geometries for the polygons geoms[members]: their boundaries are noded together on the precision grid and polygonised into faces that overlap nothing, and each face goes to the member of lowest rank among those containing it. Edges shared by members then match vertex for vertex. Faces inside no member (holes, gaps) are left out; a member that wins no face becomes None."""
+    sub = geoms[members]
+    lines = shapely.union_all(shapely.boundary(sub), grid_size=grid_size)
+    faces = shapely.get_parts(shapely.polygonize(shapely.get_parts(lines)))
+    faces = faces[shapely.area(faces) > 0]
+    face_idx, member_idx = shapely.STRtree(sub).query(shapely.point_on_surface(faces), predicate='within')
+    order = np.lexsort((rank[members][member_idx], face_idx))  # per face, the containing member of lowest rank first
+    face_idx, member_idx = face_idx[order], member_idx[order]
+    first = np.r_[True, face_idx[1:] != face_idx[:-1]] if len(face_idx) else np.zeros(0, dtype=bool)
+    owner, owned = member_idx[first], faces[face_idx[first]]
+    new = np.full(len(sub), None, dtype=object)
+    order = np.argsort(owner, kind='stable')
+    owner, owned = owner[order], owned[order]
+    bounds = np.flatnonzero(np.r_[True, owner[1:] != owner[:-1], True]) if len(owner) else np.zeros(1, dtype=np.int64)
+    for start, stop in zip(bounds[:-1], bounds[1:]):
+        new[owner[start]] = shapely.coverage_union_all(owned[start:stop])
+    return new
+
+def _repair_coverage(out: gpd.GeoDataFrame, grid_size: float, gap_width: float, class_column: str | None, priority, max_rounds: int) -> gpd.GeoDataFrame:
+    """The body of validate_coverage(repair=True), see there."""
+    out = out.explode(index_parts=False)
+    out = out[out.geometry.geom_type == 'Polygon']
+    geoms = out.geometry.to_numpy().copy()
+
+    # rank 0 wins: the classes in priority in their order, then every other class; within one, the larger polygon, then the one listed first
+    if priority is not None:
+        if class_column is None:
+            raise ValueError('A priority of classes needs the class_column they are read from.')
+        order_of = {value: i for i, value in enumerate(priority)}
+        class_rank = out[class_column].map(lambda v: order_of.get(v, len(order_of))).to_numpy()
+    else:
+        class_rank = np.zeros(len(out), dtype=np.int64)
+    rank = np.empty(len(out), dtype=np.int64)
+    rank[np.lexsort((np.arange(len(out)), -shapely.area(geoms), class_rank))] = np.arange(len(out))
+
+    left, right = _overlapping_pairs(geoms)
+    involved = np.unique(np.concatenate([left, right]))
+    n_overlaps = len(left)
+    for _ in range(max_rounds):
+        if len(involved):
+            geoms[involved] = _renode(geoms, involved, rank, grid_size)
+        alive = np.flatnonzero(~shapely.is_missing(geoms) & ~shapely.is_empty(geoms))
+        invalid = alive[~shapely.is_empty(shapely.coverage_invalid_edges(geoms[alive], gap_width=gap_width))]
+        if len(invalid) == 0:
+            break
+        # the polygons on the other side of a mismatched edge, if not flagged themselves, are re-noded with it
+        touching = shapely.STRtree(geoms[alive]).query(geoms[invalid], predicate='intersects')[1]
+        involved = np.unique(np.concatenate([invalid, alive[touching]]))
+
+    out = out.assign(geometry=geoms)
+    out = out[~(out.geometry.isna() | out.geometry.is_empty)].explode(index_parts=False)
+    out = out[out.geometry.geom_type == 'Polygon']
+    if n_overlaps:
+        warnings.warn(f'{n_overlaps} overlapping pairs of polygons were resolved' + (' by the class priority, then by area' if priority is not None else ' in favour of the larger polygon') + '.')
+    return out.rename_axis('source_index').reset_index()
+
+def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width: float = 0.0, raise_on_invalid: bool = True, repair: bool = False, class_column: str | None = None, priority=None, max_rounds: int = 5) -> gpd.GeoDataFrame:
+    """Snap a vector landscape to a common precision grid and check that it forms a valid polygonal coverage, optionally repairing it first.
 
     Every metric in this module derives adjacency from the polygon geometries themselves, so it assumes that neighbouring polygons share their edges exactly, without overlap. Floating point noise from reprojection or file round-trips breaks that assumption silently: a gap of 1e-12 m is enough for two polygons to stop touching. This function snaps every vertex to a grid of grid_size, drops polygons that are missing or collapse to empty in the process, and validates the result as a coverage, i.e. no overlaps and no edges that nearly but not exactly coincide. Call it once on a landscape before computing any metrics on it.
+
+    Real land cover data rarely forms a clean coverage: polygons overlap where one feature lies over another (a road on a bridge over a river) or where digitising left slivers, and multipart polygons hold disconnected parts. With repair, multipart polygons are split into their parts, and every area covered by several polygons is given to exactly one of them: the one whose class comes first in priority (classes not listed rank after all listed ones), else the larger polygon, else the one listed first. Only the polygons involved are recomputed: their boundaries are noded together on the precision grid, so that edges they share match vertex for vertex. Where that adds a vertex to an edge shared with a polygon outside them, which the coverage check reports as a mismatched edge, the polygons on both sides are re-noded as well, for up to max_rounds rounds. Gaps are left as they are. As polygons may be split, the result has a new RangeIndex, and a 'source_index' column holding the index label of the polygon each part came from.
 
     Nothing is reprojected: every length and area in this module is taken in the units of the CRS of gdf, so gdf must already be in a metric CRS suited to the study area. A warning is issued if its CRS is missing or not in metres, but choosing a sensible CRS is left to the caller.
 
@@ -88,9 +157,13 @@ def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width:
         grid_size (float): Precision grid in CRS units (metres) that all vertices are snapped to. Default: 1e-3
         gap_width (float): Gaps narrower than this many CRS units (metres) are reported as invalid, as they are most likely slivers rather than intentional empty space. 0 accepts every gap as empty space. Default: 0.0
         raise_on_invalid (bool): Whether an invalid coverage raises a ValueError instead of a warning. Default: True
+        repair (bool): Whether to split multipart polygons and resolve overlaps and mismatched edges before validating. Default: False
+        class_column (str): Name of the column holding the classes that priority refers to; needed with priority only. Default: None
+        priority (sequence): Classes in order of precedence where polygons overlap, the first winning, e.g. roads before water so that bridges stay roads. Default: None, i.e. the larger polygon wins
+        max_rounds (int): Largest number of rounds of re-noding with repair. Default: 5
 
     Returns:
-        geopandas.GeoDataFrame: A snapped copy of gdf in the same CRS, keeping the original index of all polygons that remain.
+        geopandas.GeoDataFrame: A snapped copy of gdf in the same CRS, keeping the original index of all polygons that remain; with repair, single-part polygons on a new RangeIndex with a 'source_index' column.
     """
     _warn_if_not_metric(gdf, 'grid_size, gap_width and all metrics')
 
@@ -101,6 +174,9 @@ def validate_coverage(gdf: gpd.GeoDataFrame, grid_size: float = 1e-3, gap_width:
     if collapsed.any():
         warnings.warn(f'{collapsed.sum()} polygons are missing or collapsed to empty at grid_size={grid_size} and were dropped.')
         out = out[~collapsed]
+
+    if repair:
+        out = _repair_coverage(out, grid_size, gap_width, class_column, priority, max_rounds)
 
     if not out.geometry.is_valid_coverage(gap_width=gap_width):
         invalid = (~out.geometry.invalid_coverage_edges(gap_width=gap_width).is_empty).sum()
