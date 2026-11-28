@@ -7,9 +7,9 @@ import numpy as np
 import pandas as pd
 import shapely
 
+import _gridcore
 from grid_vs_vector import truths
 from grid_vs_vector.grids import GridSet
-from squlm import _assign_majority  # identical in hexulm; one copy is used for both grids
 
 
 def _polygons_only(geoms: np.ndarray, classes: np.ndarray) -> gpd.GeoDataFrame:
@@ -38,34 +38,78 @@ def clip_to_hex(truth: gpd.GeoDataFrame, grids: GridSet) -> gpd.GeoDataFrame:
     return truths.coverage_from_pieces(pieces.geometry.to_numpy(), pieces['class'].to_numpy(), grids.hex_footprint, truth.crs)
 
 
-def prefilter(truth: gpd.GeoDataFrame, cells: gpd.GeoDataFrame, margin: float) -> gpd.GeoDataFrame:
-    """The full truth pre-cut to the bounding box of cells plus margin, so that the overlay in the majority rule only sees what it needs; unlike the clipped truths, it loses nothing at the footprint's edge."""
-    minx, miny, maxx, maxy = cells.total_bounds
+def _geoms(cells: gpd.GeoDataFrame | gpd.GeoSeries | np.ndarray) -> np.ndarray:
+    """The cell polygons of a GeoDataFrame, GeoSeries or array of them, as an array."""
+    return cells.geometry.to_numpy() if hasattr(cells, 'geometry') else np.asarray(cells, dtype=object)
+
+
+def prefilter(truth: gpd.GeoDataFrame, cells: gpd.GeoDataFrame | np.ndarray, margin: float) -> gpd.GeoDataFrame:
+    """The full truth pre-cut to the bounding box of cells (a GeoDataFrame or an array of polygons) plus margin, so that the majority rule only sees what it needs; unlike the clipped truths, it loses nothing at the footprint's edge."""
+    minx, miny, maxx, maxy = shapely.total_bounds(_geoms(cells))
     geoms = shapely.clip_by_rect(truth.geometry.to_numpy(), minx - margin, miny - margin, maxx + margin, maxy + margin)
     return _polygons_only(geoms, truth['class'].to_numpy()).set_crs(truth.crs)
 
 
-def classify(cells: gpd.GeoDataFrame, truth_prefiltered: gpd.GeoDataFrame) -> pd.Series:
-    """Majority class of each cell (squlm._assign_majority), as Int64; asserts that no cell is left without a class.
+def classify_codes(cells: np.ndarray, truth_prefiltered: gpd.GeoDataFrame) -> tuple[np.ndarray, pd.Index]:
+    """Majority class of each cell as int32 codes into the sorted classes of the truth, the form squlm.SquareGrid and hexulm.HexGrid hold; asserts that no cell is left without a class.
+
+    The majority rule of squlm._assign_majority and hexulm._assign_majority (and the same outcome), computed as their compact from_polygons does: _gridcore.MajorityClassifier decides cells that no truth boundary crosses from a raster and intersects only the others exactly, and the cells whose two largest class areas are too close to call there are decided against the uncut truth by gpd.overlay.
 
     Args:
-        cells (geopandas.GeoDataFrame): The grid cells, in the CRS of the truth.
+        cells (numpy.ndarray): The cell polygons, in the CRS of the truth.
         truth_prefiltered (geopandas.GeoDataFrame): The truth pre-cut by prefilter, with an int64 'class' column.
 
     Returns:
-        pandas.Series: The class of each cell, indexed like cells.
+        tuple: The code of each cell (int32) and the classes the codes index (pandas.Index).
     """
-    classes = _assign_majority(cells, truth_prefiltered, 'class')
-    assert str(classes.dtype) == 'Int64', classes.dtype
-    assert not classes.isna().any(), f'{classes.isna().sum()} cells have no class'
-    return classes
+    geoms, pcodes, uniques = _gridcore.prepare_polygons(truth_prefiltered, 'class')
+    n_codes = len(uniques) + 1  # the last code is for unclassified polygons, of which a truth has none
+    codes = np.full(len(cells), -1, dtype=np.int32)
+    bounds = shapely.bounds(cells)
+    if len(cells) and len(geoms):
+        extent = (bounds[:, 0].min(), bounds[:, 1].min(), bounds[:, 2].max(), bounds[:, 3].max())
+        pixel = float(np.median(np.minimum(bounds[:, 2] - bounds[:, 0], bounds[:, 3] - bounds[:, 1]))) / 2  # as _gridcore.assign_majority chooses it
+        classifier = _gridcore.MajorityClassifier(geoms, pcodes, n_codes, extent, pixel)
+        codes, close = classifier.classify(bounds, lambda idx: cells[idx])
+        codes[codes == n_codes - 1] = -1
+        _gridcore.resolve_close(codes, close, cells[close], truth_prefiltered.crs, truth_prefiltered, 'class', uniques)
+    assert (codes >= 0).all(), f'{(codes < 0).sum()} cells have no class'
+    return codes, uniques
 
 
-def top_two_margins(cells: gpd.GeoDataFrame, truth_prefiltered: gpd.GeoDataFrame) -> np.ndarray:
-    """For each cell overlapping at least two classes, the difference between its two largest class areas relative to the larger; how narrowly the majority rule was decided."""
-    tree = shapely.STRtree(truth_prefiltered.geometry.to_numpy())
-    cell_idx, poly_idx = tree.query(cells.geometry.to_numpy(), predicate='intersects')
-    area = shapely.area(shapely.intersection(cells.geometry.to_numpy()[cell_idx], truth_prefiltered.geometry.to_numpy()[poly_idx]))
+def classify(cells: gpd.GeoDataFrame | np.ndarray, truth_prefiltered: gpd.GeoDataFrame) -> pd.Series:
+    """Majority class of each cell (see classify_codes), as Int64; asserts that no cell is left without a class.
+
+    Args:
+        cells (geopandas.GeoDataFrame | numpy.ndarray): The grid cells, in the CRS of the truth.
+        truth_prefiltered (geopandas.GeoDataFrame): The truth pre-cut by prefilter, with an int64 'class' column.
+
+    Returns:
+        pandas.Series: The class of each cell, indexed like cells (a RangeIndex for an array).
+    """
+    codes, uniques = classify_codes(_geoms(cells), truth_prefiltered)
+    index = cells.index if hasattr(cells, 'index') else pd.RangeIndex(len(codes))
+    return _gridcore.majority_series(codes, uniques, index, truth_prefiltered['class'].dtype)
+
+
+def _boundary_segments(polygons: np.ndarray) -> np.ndarray:
+    """Every edge of every ring (exterior and interior) of polygons, as a two-point linestring; together they are the polygons' boundaries."""
+    coords, ring = shapely.get_coordinates(shapely.get_rings(polygons), return_index=True)
+    same = ring[1:] == ring[:-1]  # consecutive vertices of one ring
+    return shapely.linestrings(np.stack([coords[:-1][same], coords[1:][same]], axis=1))
+
+
+def top_two_margins(cells: gpd.GeoDataFrame | np.ndarray, truth_prefiltered: gpd.GeoDataFrame) -> np.ndarray:
+    """For each cell overlapping at least two classes, the difference between its two largest class areas relative to the larger, in the order of the cells; how narrowly the majority rule was decided.
+
+    A cell that meets two polygons meets the boundary of one of them, so, as in _gridcore.MajorityClassifier, only the cells that some truth boundary crosses are intersected with the truth; the others lie within one polygon and have no margin. The boundaries are tested segment by segment, as a contoured polygon's outline of thousands of vertices spans nearly every cell and would otherwise be tested whole against each.
+    """
+    cells = _geoms(cells)
+    polygons = truth_prefiltered.geometry.to_numpy()
+    crossed = np.unique(shapely.STRtree(_boundary_segments(polygons)).query(cells, predicate='intersects')[0])
+    cell_idx, poly_idx = shapely.STRtree(polygons).query(cells[crossed], predicate='intersects')
+    area = shapely.area(shapely.intersection(cells[crossed][cell_idx], polygons[poly_idx]))
+    cell_idx = crossed[cell_idx]
     per_class = pd.DataFrame({'cell': cell_idx, 'class': truth_prefiltered['class'].to_numpy()[poly_idx], 'area': area}).groupby(['cell', 'class'], sort=False)['area'].sum().reset_index()
     per_class = per_class.sort_values(['cell', 'area'], ascending=[True, False], kind='mergesort')
     rank = per_class.groupby('cell').cumcount().to_numpy()

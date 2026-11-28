@@ -159,7 +159,7 @@ def plot_config(cid: str, root: str) -> dict[str, Any]:
     figures.mkdir(parents=True, exist_ok=True)
     shard = root / 'results' / 'raw' / f'{cid}.csv'
     diag_shard = root / 'results' / 'diagnostics' / f'{cid}.csv'
-    diagnostics = pd.read_csv(diag_shard) if diag_shard.exists() and diag_shard.stat().st_size > 1 else pd.DataFrame(columns=['replicate', 'status'])
+    diagnostics = pd.read_csv(diag_shard, dtype={'config_id': str}) if diag_shard.exists() and diag_shard.stat().st_size > 1 else pd.DataFrame(columns=['replicate', 'status'])
     status = {'config_id': cid, 'valid': int((diagnostics.get('status') == 'ok').sum()), 'failed': int((diagnostics.get('status') == 'error').sum()), 'sample': False, 'metrics': False}
 
     gpkg = root / 'samples' / f'{cid}.gpkg'
@@ -170,7 +170,7 @@ def plot_config(cid: str, root: str) -> dict[str, Any]:
         sample_figure(cfg, gpkg, placement, figures / f'{cid}_sample.png')
         status['sample'] = True
     if shard.exists() and shard.stat().st_size > 1:
-        metrics_figure(cfg, pd.read_csv(shard), figures / f'{cid}_metrics.png')
+        metrics_figure(cfg, pd.read_csv(shard, dtype={'config_id': str}), figures / f'{cid}_metrics.png')
         status['metrics'] = True
     return status
 

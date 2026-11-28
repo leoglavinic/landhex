@@ -1,7 +1,16 @@
 """
-Stage 3 of the grid vs. vector experiment: errors against the vector truth, summaries, paired tests, grid-against-grid differences, diagnostics and analysis figures (brief §12). pandas and scipy.stats only, serial. Run from nulm/ with the geo-env interpreter:
+Stage 3 of the grid vs. vector experiment (brief §12), from the stage 1 results only; pandas and scipy.stats, serial. Run from nulm/ with the geo-env interpreter:
 
     python -m grid_vs_vector.analysis [--root output/grid_vs_vector]
+
+What it computes:
+
+- Signed error of each grid against the truth clipped to its footprint, per replicate: the log ratio ln(grid / truth) for NP, PD, AREA_MN, ED, SHAPE_MN_CIRC and ENN_MN, the difference grid − truth for SHDI and PAFRAC. Grids: sq4, sq8 and hex; for SHDI and ED, where rook and queen adjacency agree, sq and hex.
+- For the grid-only metrics PLADJ and SHAPE_MN_LAT, which have no vector counterpart, the paired differences of the values hex − sq4, hex − sq8 and sq4 − sq8.
+- For both, per (grid or comparison, configuration, metric): n, mean, SD, median, quartiles and IQR, and box plots.
+- For neutral configurations, paired two-sided Wilcoxon signed-rank tests per (configuration, metric): on |error| for hex against sq4 and hex against sq8 (hex against sq for SHDI and ED), and on the values for the grid-only comparisons. Benjamini–Hochberg over all tests together. The effect size is the share of replicates in which the first grid wins (has the smaller |error|, or for the grid-only metrics the higher value), ties counting half.
+- Per metric and comparison, the number of configurations in which each side is significantly ahead.
+- Internal diagnostics (tables/diagnostics/), not meant for reporting.
 """
 
 import argparse
@@ -19,17 +28,13 @@ from scipy import stats  # noqa: E402
 from grid_vs_vector import config  # noqa: E402
 from grid_vs_vector.plots import PARADIGM_COLOURS, PARADIGM_LABELS  # noqa: E402
 
-LOG_RATIO_METRICS = ('NP', 'PD', 'AREA_MN', 'ED', 'SHAPE_MN_CIRC', 'ENN_MN')
-ABS_ERR_METRICS = ('SHDI', 'PAFRAC')
+LOG_RATIO_METRICS = ('NP', 'PD', 'AREA_MN', 'ED', 'SHAPE_MN_CIRC', 'ENN_MN')  # positive, ratio-scale: proportional error
+DIFFERENCE_METRICS = ('SHDI', 'PAFRAC')  # SHDI may be 0 and is already logarithmic; PAFRAC is a dimension between 1 and 2
 TRUTH_METRICS = tuple(m for m in config.METRICS if m not in config.GRID_ONLY_METRICS)
-GRID_PAIRS = (('sq4', 'hex'), ('sq8', 'hex'), ('sq4', 'sq8'))
-
-# how each factor appears on an x-axis: the configs.csv column holding its level, and the axis label (spatial factors in metres)
-FACTOR_AXIS = {
-    'k': ('k', 'number of classes k'), 'minority_share': ('minority_share', 'minority share'), 'N': ('extent_m', 'extent (m)'),
-    'g_cells': ('g_m', 'feature scale g (m)'), 'element_cells': ('element_m2', 'element area (m²)'), 'shape_size': ('maxL_m', 'shape size maxL (m), minL = maxL / 4'),
-    'h': ('h', 'h'), 'p': ('p', 'p'), 'w_cells': ('w_m', 'width w (m)'), 'bearing_deg': ('bearing_deg', 'bearing β (°)'),
-}
+GRID_ONLY_PAIRS = (('hex', 'sq4'), ('hex', 'sq8'), ('sq4', 'sq8'))
+COMPARISON_COLOURS = {'hex-sq4': PARADIGM_COLOURS['sq4'], 'hex-sq8': PARADIGM_COLOURS['sq8'], 'sq4-sq8': '#7b7b7b'}
+ALPHA = 0.05
+KEY = ['config_id', 'family', 'generator', 'replicate', 'metric']
 
 
 # ======== LOADING ========
@@ -37,62 +42,197 @@ FACTOR_AXIS = {
 def load(root: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """The raw rows, the configurations and the diagnostics of a stage 1 output directory."""
     shards = sorted((root / 'results' / 'raw').glob('*.csv'))
-    raw = pd.concat([pd.read_csv(s) for s in shards if s.stat().st_size > 1], ignore_index=True)
-    configs = pd.read_csv(root / 'results' / 'configs.csv')
-    diagnostics = pd.read_csv(root / 'results' / 'diagnostics.csv')
+    raw = pd.concat([pd.read_csv(s, dtype={'config_id': str}) for s in shards if s.stat().st_size > 1], ignore_index=True)
+    configs = pd.read_csv(root / 'results' / 'configs.csv', dtype={'config_id': str})
+    diagnostics = pd.read_csv(root / 'results' / 'diagnostics.csv', dtype={'config_id': str})
     return raw, configs, diagnostics
 
 
 def wide(raw: pd.DataFrame) -> pd.DataFrame:
-    """One row per (config, replicate, metric), one column per paradigm."""
-    return raw.pivot_table(index=['config_id', 'family', 'generator', 'replicate', 'metric'], columns='paradigm', values='value', aggfunc='first', dropna=False).reset_index()
+    """One row per (config, replicate, metric) that occurs in raw, one column per paradigm."""
+    return raw.set_index(KEY + ['paradigm'])['value'].unstack('paradigm').reset_index()
 
 
-def _compared(metric: str) -> list[str]:
-    """The grid paradigms compared with the truth for a metric."""
-    if metric in config.GRID_ONLY_METRICS:
-        return []
+def grids_compared(metric: str) -> list[str]:
+    """The grids whose errors against the truth are reported for a metric."""
     return ['sq', 'hex'] if metric in config.ADJACENCY_FREE_METRICS else ['sq4', 'sq8', 'hex']
 
 
-# ======== §12.1 ERRORS ========
+def accuracy_pairs(metric: str) -> list[tuple[str, str]]:
+    """The (a, b) pairs whose |errors| are tested for a metric: hex against each square grid."""
+    return [('hex', 'sq')] if metric in config.ADJACENCY_FREE_METRICS else [('hex', 'sq4'), ('hex', 'sq8')]
+
+
+def config_labels(configs: pd.DataFrame) -> pd.DataFrame:
+    """Per configuration, the factor it varies ('baseline' for the baseline) and a short label of its level."""
+    rows = []
+    for _, row in configs.iterrows():
+        factors = row['factors'].split(';')
+        factor = 'baseline' if 'baseline' in factors else factors[0]
+        rows.append({'config_id': row['config_id'], 'varied_factor': factor, 'label': _label(row, factor)})
+    return pd.DataFrame(rows)
+
+
+def _level(row: pd.Series, factor: str) -> float:
+    """The level of factor in a configs.csv row, as a number to sort by."""
+    if factor == 'shape_size':
+        return float(row['maxL_cells'])
+    return float(row[factor])
+
+
+def _label(row: pd.Series, factor: str) -> str:
+    if factor == 'baseline':
+        return 'baseline'
+    if factor == 'shape_size':
+        return f'shape {row["minL_cells"]:g}–{row["maxL_cells"]:g}'
+    if factor == 'minority_share':
+        return f'minority {row["minority_share"]:g}'
+    return f'{factor}={_level(row, factor):g}'
+
+
+def ordered(members: pd.DataFrame, family: str) -> pd.DataFrame:
+    """The configurations of one generator in plotting order: the baseline, then each factor's sweep by level, in the design's factor order."""
+    factors = list(config.DESIGN[family]['factors'])
+
+    def key(row):
+        fs = row['factors'].split(';')
+        if 'baseline' in fs:
+            return (-1, 0.0)
+        return (factors.index(fs[0]), _level(row, fs[0]))
+    return members.assign(_key=[key(r) for _, r in members.iterrows()]).sort_values('_key').drop(columns='_key')
+
+
+# ======== ERRORS AND DIFFERENCES ========
 
 def errors(w: pd.DataFrame) -> pd.DataFrame:
-    """Long table of grid-against-truth errors per replicate: abs_err, rel_err, log_ratio (flagged when undefined) and the primary error of the metric."""
+    """Signed error of each grid against its truth per replicate: log ratio or difference (see the module docstring), NaN where undefined."""
     parts = []
     for metric in TRUTH_METRICS:
         sub = w[w['metric'] == metric]
-        for paradigm in _compared(metric):
+        for paradigm in grids_compared(metric):
             truth = config.TRUTH_OF[paradigm]
             grid_value, truth_value = sub[paradigm].to_numpy(float), sub[truth].to_numpy(float)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                rel = np.where(truth_value != 0, (grid_value - truth_value) / truth_value, np.nan)
-                defined = (grid_value > 0) & (truth_value > 0)
-                log_ratio = np.where(defined, np.log(np.where(defined, grid_value, 1) / np.where(defined, truth_value, 1)), np.nan)
-            frame = sub[['config_id', 'family', 'generator', 'replicate', 'metric']].copy()
-            frame['paradigm'], frame['truth'] = paradigm, truth
-            frame['grid_value'], frame['truth_value'] = grid_value, truth_value
-            frame['abs_err'] = grid_value - truth_value
-            frame['rel_err'] = rel
-            frame['log_ratio'] = log_ratio
-            frame['log_ratio_undefined'] = ~defined
-            frame['primary_err'] = log_ratio if metric in LOG_RATIO_METRICS else frame['abs_err'].to_numpy()
+            if metric in LOG_RATIO_METRICS:
+                with np.errstate(invalid='ignore'):
+                    defined = (grid_value > 0) & (truth_value > 0)
+                error = np.full(len(sub), np.nan)
+                error[defined] = np.log(grid_value[defined] / truth_value[defined])
+                measure = 'log_ratio'
+            else:
+                error, measure = grid_value - truth_value, 'difference'
+            frame = sub[KEY].copy()
+            frame['paradigm'], frame['truth'], frame['measure'] = paradigm, truth, measure
+            frame['grid_value'], frame['truth_value'], frame['error'] = grid_value, truth_value, error
             parts.append(frame)
     return pd.concat(parts, ignore_index=True)
 
 
-def identity_check(err: pd.DataFrame) -> pd.DataFrame:
-    """Numerical check of the expected redundancy: with no background, PD × AREA_MN = 100 for every landscape, so log_ratio(AREA_MN) = −log_ratio(PD), and log_ratio(PD) − log_ratio(NP) is the log of the truth-to-grid area ratio, the same in every replicate of a configuration."""
-    key = ['config_id', 'replicate', 'paradigm']
-    lr = err[err['metric'].isin(['NP', 'PD', 'AREA_MN'])].pivot_table(index=key, columns='metric', values='log_ratio').reset_index()
-    values = err[err['metric'].isin(['PD', 'AREA_MN'])].pivot_table(index=key, columns='metric', values=['grid_value', 'truth_value']).reset_index()
+def grid_differences(w: pd.DataFrame) -> pd.DataFrame:
+    """Paired differences of the grid-only metrics' values per replicate: hex − sq4, hex − sq8, sq4 − sq8."""
+    parts = []
+    for metric in config.GRID_ONLY_METRICS:
+        sub = w[w['metric'] == metric]
+        for a, b in GRID_ONLY_PAIRS:
+            frame = sub[KEY].copy()
+            frame['comparison'], frame['a'], frame['b'] = f'{a}-{b}', a, b
+            frame['value_a'], frame['value_b'] = sub[a].to_numpy(float), sub[b].to_numpy(float)
+            frame['difference'] = frame['value_a'] - frame['value_b']
+            parts.append(frame)
+    return pd.concat(parts, ignore_index=True)
+
+
+def describe(frame: pd.DataFrame, by: list[str], column: str) -> pd.DataFrame:
+    """Per group: replicates, n (defined values), mean, SD, median, quartiles and IQR of column."""
     rows = []
-    for paradigm, sub in lr.groupby('paradigm'):
-        area_offset = (sub['PD'] - sub['NP']).groupby(sub['config_id']).agg(lambda s: s.max() - s.min())
+    for key, sub in frame.groupby(by, sort=False):
+        x = sub[column].dropna()
+        q25, q75 = (float(x.quantile(0.25)), float(x.quantile(0.75))) if len(x) else (np.nan, np.nan)
+        rows.append({**dict(zip(by, key)), 'replicates': len(sub), 'n': len(x),
+                     'mean': float(x.mean()) if len(x) else np.nan, 'sd': float(x.std()) if len(x) > 1 else np.nan,
+                     'median': float(x.median()) if len(x) else np.nan, 'q25': q25, 'q75': q75, 'iqr': q75 - q25})
+    return pd.DataFrame(rows)
+
+
+# ======== TESTS ========
+
+def paired_test(a: np.ndarray, b: np.ndarray, a_wins_when_smaller: bool) -> dict:
+    """Paired two-sided Wilcoxon signed-rank test of a against b on the pairs where both are defined, zero differences dropped (scipy's default); the share of pairs a wins, ties counting half; the median of a − b."""
+    keep = ~(np.isnan(a) | np.isnan(b))
+    d = a[keep] - b[keep]
+    n_pairs, n_nonzero = len(d), int(np.count_nonzero(d))
+    statistic = p = np.nan
+    if n_nonzero > 0:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            result = stats.wilcoxon(a[keep], b[keep])
+        statistic, p = float(result.statistic), float(result.pvalue)
+    wins = (d < 0) if a_wins_when_smaller else (d > 0)
+    share = float((wins.sum() + 0.5 * (d == 0).sum()) / n_pairs) if n_pairs else np.nan
+    return {'n_pairs': n_pairs, 'n_nonzero': n_nonzero, 'statistic': statistic, 'p': p, 'share_a_wins': share,
+            'median_a_minus_b': float(np.median(d)) if n_pairs else np.nan}
+
+
+def benjamini_hochberg(p: np.ndarray) -> np.ndarray:
+    """Benjamini–Hochberg adjusted p-values over the non-NaN entries; NaN stays NaN."""
+    p = np.asarray(p, float)
+    adjusted = np.full_like(p, np.nan)
+    valid = ~np.isnan(p)
+    if valid.any():
+        adjusted[valid] = stats.false_discovery_control(p[valid], method='bh')
+    return adjusted
+
+
+def tests(err: pd.DataFrame, diffs: pd.DataFrame) -> pd.DataFrame:
+    """The paired Wilcoxon tests of the neutral configurations (see the module docstring), with BH-adjusted p-values over all of them, significance at ALPHA and the side a significant result favours."""
+    rows = []
+    neutral = err[err['family'] == 'neutral']
+    table = neutral.set_index(['config_id', 'generator', 'metric', 'replicate', 'paradigm'])['error'].unstack('paradigm').abs()
+    for (cid, generator, metric), sub in table.groupby(level=['config_id', 'generator', 'metric']):
+        measure = '|log ratio|' if metric in LOG_RATIO_METRICS else '|difference|'
+        for a, b in accuracy_pairs(metric):
+            rows.append({'config_id': cid, 'generator': generator, 'metric': metric, 'kind': 'accuracy', 'tested': measure, 'comparison': f'{a}-{b}', 'a': a, 'b': b,
+                         **paired_test(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True)})
+    for (cid, generator, metric, comparison), sub in diffs[diffs['family'] == 'neutral'].groupby(['config_id', 'generator', 'metric', 'comparison'], sort=False):
+        a, b = comparison.split('-')
+        rows.append({'config_id': cid, 'generator': generator, 'metric': metric, 'kind': 'grid_only', 'tested': 'value', 'comparison': comparison, 'a': a, 'b': b,
+                     **paired_test(sub['value_a'].to_numpy(float), sub['value_b'].to_numpy(float), a_wins_when_smaller=False)})
+    t = pd.DataFrame(rows)
+    t['p_bh'] = benjamini_hochberg(t['p'].to_numpy())
+    t['significant'] = t['p_bh'] < ALPHA
+    t['favours'] = np.select([t['significant'] & (t['share_a_wins'] > 0.5), t['significant'] & (t['share_a_wins'] < 0.5), t['significant']],
+                             [t['a'], t['b'], 'unclear'], default='')
+    return t
+
+
+def test_counts(t: pd.DataFrame) -> pd.DataFrame:
+    """Per metric and comparison, the number of neutral configurations in which a or b is significantly ahead, neither is, or no test was possible."""
+    rows = []
+    for (kind, metric, comparison), sub in t.groupby(['kind', 'metric', 'comparison'], sort=False):
+        a, b = comparison.split('-')
+        tested = sub['p'].notna()
+        rows.append({'kind': kind, 'metric': metric, 'comparison': comparison, 'configurations': len(sub),
+                     'favours_a': int((sub['favours'] == a).sum()), 'favours_b': int((sub['favours'] == b).sum()),
+                     'not_significant': int((tested & ~sub['significant']).sum()), 'unclear': int((sub['favours'] == 'unclear').sum()),
+                     'not_testable': int((~tested).sum()), 'median_share_a_wins': float(sub['share_a_wins'].median())})
+    order = {m: i for i, m in enumerate(config.METRICS)}
+    return pd.DataFrame(rows).sort_values(['kind', 'metric', 'comparison'], key=lambda s: s.map(order) if s.name == 'metric' else s).reset_index(drop=True)
+
+
+# ======== DIAGNOSTICS (internal) ========
+
+def identity_check(err: pd.DataFrame) -> pd.DataFrame:
+    """Numerical check of the expected redundancy: with no background, PD × AREA_MN = 100 for every landscape, so the log-ratio error of AREA_MN is minus that of PD, and the PD error minus the NP error is the log of the truth-to-grid area ratio, the same in every replicate of a configuration."""
+    key = ['config_id', 'replicate', 'paradigm']
+    sub = err[err['metric'].isin(['NP', 'PD', 'AREA_MN'])]
+    lr = sub.pivot_table(index=key, columns='metric', values='error').reset_index()
+    values = sub[sub['metric'].isin(['PD', 'AREA_MN'])].pivot_table(index=key, columns='metric', values=['grid_value', 'truth_value']).reset_index()
+    rows = []
+    for paradigm, part in lr.groupby('paradigm'):
+        area_offset = (part['PD'] - part['NP']).groupby(part['config_id']).agg(lambda s: s.max() - s.min())
         vals = values[values['paradigm'] == paradigm]
         rows.append({
             'paradigm': paradigm,
-            'max_abs(lr_PD + lr_AREA_MN)': float((sub['PD'] + sub['AREA_MN']).abs().max()),
+            'max_abs(lr_PD + lr_AREA_MN)': float((part['PD'] + part['AREA_MN']).abs().max()),
             'max_range_within_config(lr_PD - lr_NP)': float(area_offset.max()),
             'max_abs(grid PD*AREA_MN - 100)': float((vals[('grid_value', 'PD')] * vals[('grid_value', 'AREA_MN')] - 100).abs().max()),
             'max_abs(truth PD*AREA_MN - 100)': float((vals[('truth_value', 'PD')] * vals[('truth_value', 'AREA_MN')] - 100).abs().max()),
@@ -100,134 +240,8 @@ def identity_check(err: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-# ======== §12.2 SUMMARIES AND TESTS ========
-
-def _win_rates(err: pd.DataFrame) -> pd.DataFrame:
-    """Share of replicates (among those where every compared paradigm is defined) in which each paradigm has the smallest |primary error|, ties split."""
-    table = err.pivot_table(index=['config_id', 'replicate', 'metric'], columns='paradigm', values='primary_err').abs()
-    rows = []
-    for metric in TRUTH_METRICS:
-        paradigms = _compared(metric)
-        sub = table.xs(metric, level='metric')[paradigms].dropna()
-        if sub.empty:
-            continue
-        best = sub.to_numpy() == sub.min(axis=1).to_numpy()[:, None]
-        share = best / best.sum(axis=1, keepdims=True)
-        frame = pd.DataFrame(share, index=sub.index, columns=paradigms).groupby(level='config_id').mean()
-        for paradigm in paradigms:
-            rows += [{'config_id': cid, 'metric': metric, 'paradigm': paradigm, 'win_rate': rate} for cid, rate in frame[paradigm].items()]
-    return pd.DataFrame(rows)
-
-
-def summary(err: pd.DataFrame) -> pd.DataFrame:
-    """Per (config, paradigm, metric): bias, SD, RMSE, MAE of the primary error, its definedness rate and the win rate."""
-    grouped = err.groupby(['config_id', 'family', 'generator', 'paradigm', 'metric'])['primary_err']
-    out = pd.DataFrame({
-        'n': grouped.size(),
-        'bias': grouped.mean(),
-        'sd': grouped.std(),
-        'rmse': grouped.apply(lambda s: float(np.sqrt(np.nanmean(s ** 2))) if s.notna().any() else np.nan),
-        'mae': grouped.apply(lambda s: float(np.nanmean(s.abs())) if s.notna().any() else np.nan),
-        'median': grouped.median(),
-        'q25': grouped.quantile(0.25),
-        'q75': grouped.quantile(0.75),
-        'definedness': grouped.apply(lambda s: s.notna().mean()),
-    }).reset_index()
-    out['primary_measure'] = np.where(out['metric'].isin(LOG_RATIO_METRICS), 'log_ratio', 'abs_err')
-    return out.merge(_win_rates(err), on=['config_id', 'metric', 'paradigm'], how='left')
-
-
-def holm(p: list[float]) -> list[float]:
-    """Holm-adjusted p-values (NaN stays NaN and does not count towards the number of tests)."""
-    p = np.asarray(p, float)
-    adjusted = np.full_like(p, np.nan)
-    valid = np.flatnonzero(~np.isnan(p))
-    order = valid[np.argsort(p[valid], kind='mergesort')]
-    running = 0.0
-    for rank, i in enumerate(order):
-        running = max(running, min(1.0, (len(order) - rank) * p[i]))
-        adjusted[i] = running
-    return adjusted.tolist()
-
-
-def _wilcoxon(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
-    """Paired two-sided Wilcoxon signed-rank test of a against b; NaN when undefined (too few pairs, or all differences zero)."""
-    if len(a) < 2 or np.all(a - b == 0):
-        return np.nan, np.nan
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        result = stats.wilcoxon(a, b)
-    return float(result.statistic), float(result.pvalue)
-
-
-def tests(err: pd.DataFrame) -> pd.DataFrame:
-    """Neutral configurations: Friedman test on |primary error| across sq4, sq8 and hex, then pairwise Wilcoxon tests with Holm correction within each (config, metric); SHDI and ED: one Wilcoxon test, sq against hex. Only replicates where every compared paradigm is defined enter."""
-    neutral = err[err['family'] == 'neutral']
-    table = neutral.pivot_table(index=['config_id', 'generator', 'metric', 'replicate'], columns='paradigm', values='primary_err').abs()
-    rows = []
-    for (cid, generator, metric), sub in table.groupby(level=['config_id', 'generator', 'metric']):
-        paradigms = _compared(metric)
-        data = sub[paradigms].dropna()
-        n = len(data)
-        head = {'config_id': cid, 'generator': generator, 'metric': metric, 'n': n}
-        if len(paradigms) == 3:
-            stat = p = np.nan
-            if n >= 3 and not np.all(data.to_numpy() == data.to_numpy()[:, :1]):
-                with warnings.catch_warnings():
-                    warnings.simplefilter('ignore')
-                    result = stats.friedmanchisquare(*(data[c].to_numpy() for c in paradigms))
-                stat, p = float(result.statistic), float(result.pvalue)
-            rows.append({**head, 'test': 'friedman', 'comparison': 'sq4,sq8,hex', 'statistic': stat, 'p': p, 'p_holm': np.nan, 'median_abs_err_diff': np.nan})
-            pairs = [('sq4', 'sq8'), ('sq4', 'hex'), ('sq8', 'hex')]
-        else:
-            pairs = [('sq', 'hex')]
-        results = [_wilcoxon(data[a].to_numpy(), data[b].to_numpy()) for a, b in pairs]
-        adjusted = holm([p for _, p in results]) if len(pairs) > 1 else [p for _, p in results]
-        for (a, b), (stat, p), p_adj in zip(pairs, results, adjusted):
-            rows.append({**head, 'test': 'wilcoxon', 'comparison': f'{a}-{b}', 'statistic': stat, 'p': p, 'p_holm': p_adj,
-                         'median_abs_err_diff': float(np.median(data[a] - data[b])) if n else np.nan})
-    return pd.DataFrame(rows)
-
-
-# ======== §12.3 GRID AGAINST GRID ========
-
-def grid_vs_grid(w: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Per-replicate differences sq4 − hex, sq8 − hex and sq4 − sq8 (sq − hex for SHDI and ED) for every metric, their summaries and, for neutral configurations, paired Wilcoxon tests with Holm correction within each (config, metric)."""
-    parts = []
-    for metric in config.METRICS:
-        sub = w[w['metric'] == metric]
-        pairs = [('sq', 'hex')] if metric in config.ADJACENCY_FREE_METRICS else list(GRID_PAIRS)
-        for a, b in pairs:
-            frame = sub[['config_id', 'family', 'generator', 'replicate', 'metric']].copy()
-            frame['comparison'] = f'{a}-{b}'
-            frame['a'], frame['b'] = sub[a].to_numpy(float), sub[b].to_numpy(float)
-            frame['diff'] = frame['a'] - frame['b']
-            parts.append(frame)
-    diffs = pd.concat(parts, ignore_index=True)
-
-    rows = []
-    for (cid, family, generator, metric), sub in diffs.groupby(['config_id', 'family', 'generator', 'metric']):
-        comparisons = list(sub.groupby('comparison', sort=False))
-        tested = []
-        for comparison, s in comparisons:
-            d = s.dropna(subset=['a', 'b'])
-            stat, p = _wilcoxon(d['a'].to_numpy(), d['b'].to_numpy()) if family == 'neutral' else (np.nan, np.nan)
-            tested.append(p)
-            x = s['diff']
-            rows.append({'config_id': cid, 'family': family, 'generator': generator, 'metric': metric, 'comparison': comparison, 'n': len(x),
-                         'mean': x.mean(), 'sd': x.std(), 'rmse': float(np.sqrt(np.nanmean(x ** 2))) if x.notna().any() else np.nan,
-                         'mae': float(np.nanmean(x.abs())) if x.notna().any() else np.nan, 'median': x.median(),
-                         'definedness': x.notna().mean(), 'wilcoxon_statistic': stat, 'p': p})
-        adjusted = holm(tested) if len(tested) > 1 else tested
-        for row, p_adj in zip(rows[-len(tested):], adjusted):
-            row['p_holm'] = p_adj
-    return diffs, pd.DataFrame(rows)
-
-
-# ======== §12.4 DIAGNOSTICS ========
-
 def footprint_effect(w: pd.DataFrame) -> pd.DataFrame:
-    """vector_sq against vector_hex per metric: how much the footprint shape alone changes the truth."""
+    """vector_sq against vector_hex per metric: how much the (now nearly identical) footprints alone change the truth."""
     sub = w[w['metric'].isin(TRUTH_METRICS)].copy()
     sub['diff'] = sub['vector_sq'] - sub['vector_hex']
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -271,149 +285,60 @@ def uniform_ties(diagnostics: pd.DataFrame, configs: pd.DataFrame) -> pd.DataFra
     return uniform.merge(configs[['config_id', 'N', 'k', 'w_cells', 'w_m', 'bearing_deg']], on='config_id').sort_values(['generator', 'N', 'k', 'w_cells', 'bearing_deg'])
 
 
-def rankings(summ: pd.DataFrame, configs: pd.DataFrame) -> pd.DataFrame:
-    """Per configuration and metric, the paradigms ranked by median |primary error| (ties by MAE), with the factor levels, to locate where the ranking flips."""
-    s = summ.copy()
-    s['median_abs'] = s['median'].abs()
-    rows = []
-    for (cid, metric), sub in s.groupby(['config_id', 'metric']):
-        sub = sub.sort_values(['median_abs', 'mae'], kind='mergesort')
-        rows.append({'config_id': cid, 'metric': metric, 'ranking': ' < '.join(sub['paradigm']), 'best': sub['paradigm'].iloc[0],
-                     'best_win_rate': sub['win_rate'].iloc[0] if 'win_rate' in sub else np.nan})
-    return pd.DataFrame(rows).merge(configs, on='config_id')
+# ======== BOX PLOTS ========
+
+def _axis_label(metric: str) -> str:
+    if metric in config.GRID_ONLY_METRICS:
+        return f'{metric}: difference of values'
+    return f'{metric}: ln(grid / truth)' if metric in LOG_RATIO_METRICS else f'{metric}: grid − truth'
 
 
-# ======== §12.5 FIGURES ========
-
-def _sweeps(configs: pd.DataFrame) -> list[tuple[str, str, str, pd.DataFrame]]:
-    """Every (family, generator, factor) sweep with its configurations, ordered by factor level."""
-    sweeps = []
-    for (family, generator), sub in configs.groupby(['family', 'generator']):
-        factors = config.DESIGN[family]['factors']
-        for factor, spec in factors.items():
-            if generator not in spec['applies_to']:
-                continue
-            members = sub[sub['factors'].str.split(';').apply(lambda fs: factor in fs)]
-            if len(members) > 1:
-                column = FACTOR_AXIS[factor][0]
-                sweeps.append((family, generator, factor, members.sort_values(column)))
-    return sweeps
-
-
-def error_vs_factor_figures(summ: pd.DataFrame, configs: pd.DataFrame, out: Path) -> int:
-    """For each generator and each factor it varies, the median primary error per paradigm with an IQR band against the factor level, one panel per metric."""
+def boxplot_figures(err: pd.DataFrame, diffs: pd.DataFrame, configs: pd.DataFrame, out: Path) -> int:
+    """One figure per (family, generator, metric): along x the generator's configurations, per configuration one box per grid (signed error) or per grid-only comparison (difference); single points for the deterministic uniform landscapes."""
     out.mkdir(parents=True, exist_ok=True)
+    err_by = {key: sub for key, sub in err.groupby(['config_id', 'metric', 'paradigm'])}
+    diff_by = {key: sub for key, sub in diffs.groupby(['config_id', 'metric', 'comparison'])}
     count = 0
-    for family, generator, factor, members in _sweeps(configs):
-        column, label = FACTOR_AXIS[factor]
-        fig, axes = plt.subplots(2, 4, figsize=(19, 8.5), sharex=True)
-        for ax, metric in zip(axes.flat, TRUTH_METRICS):
-            sub = summ[(summ['metric'] == metric) & summ['config_id'].isin(members['config_id'])].merge(members[['config_id', column]], on='config_id')
-            for paradigm in _compared(metric):
-                line = sub[sub['paradigm'] == paradigm].sort_values(column)
-                if line.empty:
-                    continue
-                colour = PARADIGM_COLOURS[paradigm]
-                ax.plot(line[column], line['median'], marker='o', markersize=5, linewidth=2, color=colour, label=PARADIGM_LABELS[paradigm])
-                if family == 'neutral':
-                    ax.fill_between(line[column], line['q25'], line['q75'], color=colour, alpha=0.15, linewidth=0)
-            ax.axhline(0, color='#444444', linewidth=0.8)
-            ax.set_title(metric, fontsize=11)
-            ax.set_ylabel(f'{"log(grid / truth)" if metric in LOG_RATIO_METRICS else "grid − truth"}', fontsize=9)
-            ax.grid(color='#ececec', linewidth=0.6)
-            ax.set_axisbelow(True)
-            ax.tick_params(labelsize=8)
-        for ax in axes[-1]:
-            ax.set_xlabel(label, fontsize=9)
-        handles = [plt.Line2D([], [], color=PARADIGM_COLOURS[p], linewidth=2, marker='o', label=PARADIGM_LABELS[p]) for p in ('sq4', 'sq8', 'sq', 'hex')]
-        fig.legend(handles=handles, loc='lower center', ncol=4, frameon=False)
-        what = 'median primary error, IQR band across replicates' if family == 'neutral' else 'primary error (deterministic)'
-        fig.suptitle(f'{family} · {generator}: error against {factor} ({what}; sq = sq (4 = 8) for SHDI and ED)', fontsize=12)
-        fig.tight_layout(rect=(0, 0.05, 1, 0.95))
-        fig.savefig(out / f'{family}_{generator}_{factor}.png', dpi=100)
-        plt.close(fig)
-        count += 1
-    return count
-
-
-def win_rate_figures(summ: pd.DataFrame, out: Path) -> None:
-    """Win rate per paradigm and metric, over all neutral configurations and per generator."""
-    out.mkdir(parents=True, exist_ok=True)
-    neutral = summ[summ['family'] == 'neutral']
-    groups = [('all neutral configurations', 'all', neutral)] + [(g, g, neutral[neutral['generator'] == g]) for g in config.NEUTRAL_GENERATORS]
-    for title, name, sub in groups:
-        rates = sub.groupby(['metric', 'paradigm'])['win_rate'].mean()
-        fig, ax = plt.subplots(figsize=(12, 4.8))
-        positions, labels = [], []
-        x = 0.0
-        for metric in TRUTH_METRICS:
-            paradigms = _compared(metric)
-            for i, paradigm in enumerate(paradigms):
-                value = rates.get((metric, paradigm), np.nan)
-                ax.bar(x + i * 0.27, value, width=0.25, color=PARADIGM_COLOURS[paradigm], edgecolor='white', linewidth=1)
-            positions.append(x + (len(paradigms) - 1) * 0.27 / 2)
-            labels.append(metric)
-            x += 1.1
-        ax.axhline(1 / 3, color='#999999', linewidth=0.8, linestyle=':')
-        ax.axhline(1 / 2, color='#999999', linewidth=0.8, linestyle='--')
-        ax.set_xticks(positions, labels, fontsize=9)
-        ax.set_ylim(0, 1)
-        ax.set_ylabel('win rate (share of replicates)')
-        ax.grid(axis='y', color='#ececec')
-        ax.set_axisbelow(True)
-        handles = [plt.Rectangle((0, 0), 1, 1, color=PARADIGM_COLOURS[p], label=PARADIGM_LABELS[p]) for p in ('sq4', 'sq8', 'sq', 'hex')]
-        ax.legend(handles=handles, ncol=4, loc='upper right', frameon=False, fontsize=9)
-        ax.set_title(f'Win rate (smallest |primary error|, ties split) — {title}; dotted 1/3, dashed 1/2 = chance', fontsize=11)
-        fig.tight_layout()
-        fig.savefig(out / f'win_rate_{name}.png', dpi=100)
-        plt.close(fig)
-
-
-def grid_vs_grid_figures(diffs: pd.DataFrame, configs: pd.DataFrame, out: Path) -> None:
-    """Box plots of the pairwise grid differences of PLADJ and SHAPE_MN_LAT per configuration, one figure per generator."""
-    out.mkdir(parents=True, exist_ok=True)
-    colours = {'sq4-hex': PARADIGM_COLOURS['sq4'], 'sq8-hex': PARADIGM_COLOURS['sq8'], 'sq4-sq8': '#7b7b7b'}
     for (family, generator), members in configs.groupby(['family', 'generator']):
-        members = members.sort_values('factors')
-        labels = [_short_label(row) for _, row in members.iterrows()]
-        fig, axes = plt.subplots(2, 1, figsize=(max(10, 0.9 * len(members) + 3), 8.5), sharex=True)
-        for ax, metric in zip(axes, config.GRID_ONLY_METRICS):
-            for j, comparison in enumerate(colours):
-                data = [diffs[(diffs['config_id'] == cid) & (diffs['metric'] == metric) & (diffs['comparison'] == comparison)]['diff'].dropna().to_numpy() for cid in members['config_id']]
-                positions = np.arange(len(members)) + (j - 1) * 0.27
-                if family == 'neutral':
-                    box = ax.boxplot([d if len(d) else [np.nan] for d in data], positions=positions, widths=0.22, patch_artist=True, showfliers=False, medianprops={'color': 'black'})
-                    for patch in box['boxes']:
-                        patch.set(facecolor=colours[comparison], alpha=0.6, edgecolor=colours[comparison])
-                else:
-                    ax.scatter(positions, [d[0] if len(d) else np.nan for d in data], color=colours[comparison], s=30, zorder=3)
-            ax.axhline(0, color='#444444', linewidth=0.8)
-            ax.set_ylabel(f'{metric} difference')
-            ax.grid(axis='y', color='#ececec')
-            ax.set_axisbelow(True)
-            if metric == 'PLADJ':
-                ax.set_title('PLADJ (sq8 = queen adjacency, no FRAGSTATS equivalent)', fontsize=10)
+        members = ordered(members, family)
+        ids = members['config_id'].tolist()
+        labels = [_label(row, 'baseline' if 'baseline' in row['factors'].split(';') else row['factors'].split(';')[0]) for _, row in members.iterrows()]
+        for metric in config.METRICS:
+            if metric in config.GRID_ONLY_METRICS:
+                groups = [(c, COMPARISON_COLOURS[c], c, diff_by, 'difference') for c in COMPARISON_COLOURS]
             else:
-                ax.set_title('SHAPE_MN_LAT (lattice-calibrated shape index)', fontsize=10)
-        axes[-1].set_xticks(range(len(members)), labels, rotation=60, ha='right', fontsize=8)
-        handles = [plt.Rectangle((0, 0), 1, 1, color=c, label=k) for k, c in colours.items()]
-        fig.legend(handles=handles, loc='upper right', ncol=3, frameon=False)
-        fig.suptitle(f'{family} · {generator}: grid against grid', fontsize=12, x=0.3)
-        fig.tight_layout(rect=(0, 0, 1, 0.95))
-        fig.savefig(out / f'{family}_{generator}.png', dpi=100)
-        plt.close(fig)
-
-
-def _short_label(row: pd.Series) -> str:
-    """Short x-axis label of a configuration: its varied factor and level."""
-    factors = row['factors'].split(';')
-    if 'baseline' in factors:
-        return 'baseline'
-    factor = factors[0]
-    if factor == 'shape_size':
-        return f'shape {row["minL_cells"]:g}–{row["maxL_cells"]:g} cells'
-    column = FACTOR_AXIS[factor][0]
-    return f'{factor}={row[column]:.3g}'
+                groups = [(p, PARADIGM_COLOURS[p], PARADIGM_LABELS[p], err_by, 'error') for p in grids_compared(metric)]
+            width = 0.8 / len(groups)
+            fig, ax = plt.subplots(figsize=(max(8.0, 0.32 * len(ids) * len(groups) + 3), 5.0))
+            for j, (name, colour, legend, source, column) in enumerate(groups):
+                for i, cid in enumerate(ids):
+                    sub = source.get((cid, metric, name))
+                    values = sub[column].dropna().to_numpy() if sub is not None else np.empty(0)
+                    if len(values) == 0:
+                        continue
+                    x = i + (j - (len(groups) - 1) / 2) * width
+                    if family == 'neutral':
+                        box = ax.boxplot(values, positions=[x], widths=width * 0.85, patch_artist=True, flierprops={'markersize': 2.5, 'markeredgecolor': colour},
+                                         medianprops={'color': 'black', 'linewidth': 1.2})
+                        for patch in box['boxes']:
+                            patch.set(facecolor=colour, alpha=0.55, edgecolor=colour)
+                    else:
+                        ax.scatter([x], values, s=36, color=colour, edgecolor='white', linewidth=0.6, zorder=3)
+            ax.axhline(0, color='#444444', linewidth=0.8)
+            ax.set_xticks(range(len(ids)), labels, rotation=45, ha='right', fontsize=8)
+            ax.set_xlim(-0.6, len(ids) - 0.4)
+            ax.set_ylabel(_axis_label(metric), fontsize=9)
+            ax.tick_params(axis='y', labelsize=8)
+            ax.grid(axis='y', color='#ececec', linewidth=0.6)
+            ax.set_axisbelow(True)
+            ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=colour, alpha=0.7, label=legend) for _, colour, legend, _, _ in groups], loc='upper right', ncol=len(groups), frameon=False, fontsize=8)
+            what = 'replicates per configuration' if family == 'neutral' else 'one deterministic run per configuration'
+            ax.set_title(f'{family} · {generator} · {metric} ({what})', fontsize=10)
+            fig.tight_layout()
+            fig.savefig(out / f'{family}_{generator}_{metric}.png', dpi=100)
+            plt.close(fig)
+            count += 1
+    return count
 
 
 # ======== MAIN ========
@@ -424,34 +349,37 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     tables, figures = root / 'tables', root / 'figures' / 'analysis'
-    tables.mkdir(parents=True, exist_ok=True)
+    (tables / 'diagnostics').mkdir(parents=True, exist_ok=True)
 
     raw, configs, diagnostics = load(root)
+    labels = config_labels(configs)
     w = wide(raw)
     err = errors(w)
+    diffs = grid_differences(w)
     err.to_csv(tables / 'errors.csv', index=False)
+    diffs.to_csv(tables / 'grid_differences.csv', index=False)
+
+    describe(err, ['config_id', 'family', 'generator', 'metric', 'paradigm', 'measure'], 'error').merge(labels, on='config_id').to_csv(tables / 'error_summary.csv', index=False)
+    describe(diffs, ['config_id', 'family', 'generator', 'metric', 'comparison'], 'difference').merge(labels, on='config_id').to_csv(tables / 'grid_difference_summary.csv', index=False)
+    t = tests(err, diffs).merge(labels, on='config_id')
+    t.to_csv(tables / 'tests.csv', index=False)
+    counts = test_counts(t)
+    counts.to_csv(tables / 'test_counts.csv', index=False)
+
     identity = identity_check(err)
-    identity.to_csv(tables / 'identity_check.csv', index=False)
-
-    summ = summary(err)
-    summ.to_csv(tables / 'summary.csv', index=False)
-    tests(err).to_csv(tables / 'tests.csv', index=False)
-    diffs, gvg = grid_vs_grid(w)
-    gvg.to_csv(tables / 'grid_vs_grid.csv', index=False)
-
-    footprint_effect(w).to_csv(tables / 'vector_footprint_effect.csv', index=False)
-    pland_drift(diagnostics).to_csv(tables / 'pland_drift.csv', index=False)
+    identity.to_csv(tables / 'diagnostics' / 'identity_check.csv', index=False)
+    footprint_effect(w).to_csv(tables / 'diagnostics' / 'vector_footprint_effect.csv', index=False)
+    pland_drift(diagnostics).to_csv(tables / 'diagnostics' / 'pland_drift.csv', index=False)
     np_check, np_exceptions = point_adjacency_check(diagnostics)
-    np_check.to_csv(tables / 'np_point_adj_check.csv', index=False)
-    np_exceptions.to_csv(tables / 'np_point_adj_exceptions.csv', index=False)
-    uniform_ties(diagnostics, configs).to_csv(tables / 'uniform_ties.csv', index=False)
-    rankings(summ, configs).to_csv(tables / 'rankings.csv', index=False)
+    np_check.to_csv(tables / 'diagnostics' / 'np_point_adj_check.csv', index=False)
+    np_exceptions.to_csv(tables / 'diagnostics' / 'np_point_adj_exceptions.csv', index=False)
+    uniform_ties(diagnostics, configs).to_csv(tables / 'diagnostics' / 'uniform_ties.csv', index=False)
 
-    n_sweeps = error_vs_factor_figures(summ, configs, figures / 'error_vs_factor')
-    win_rate_figures(summ, figures / 'win_rates')
-    grid_vs_grid_figures(diffs, configs, figures / 'grid_vs_grid')
+    n_figures = boxplot_figures(err, diffs, configs, figures / 'boxplots')
 
-    print(f'{raw["config_id"].nunique()} configurations, {len(raw)} rows; tables in {tables}, {n_sweeps} factor sweeps plotted to {figures}')
+    print(f'{raw["config_id"].nunique()} configurations, {len(raw)} rows; {len(t)} tests ({int(t["significant"].sum())} significant after BH at {ALPHA}); '
+          f'tables in {tables}, {n_figures} box-plot figures in {figures / "boxplots"}')
+    print('Configurations per metric and comparison (accuracy: favours = smaller |error|; grid_only: favours = higher value):\n' + counts.to_string(index=False))
     print('PD/AREA_MN/NP identity check:\n' + identity.to_string(index=False))
     print('point_adj check:\n' + np_check.to_string(index=False))
     return 0

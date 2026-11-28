@@ -18,30 +18,35 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from grid_vs_vector import config, grids
 
 _GRIDS: dict[int, grids.GridSet] = {}
 
-# rough relative cost per replicate at N = 16, from the pilot; only used to order tasks of the same extent
+# rough relative cost per replicate, from a pilot at N = 16; only used to order tasks of the same extent
 _GENERATOR_COST = {'randomRectangularCluster': 4, 'randomHexCluster': 4, 'mpd': 2, 'random': 2, 'randomClusterNN': 1.5}
+_PILOT_N = config.DESIGN['neutral']['baseline']['N']  # the extent the pilot runs at (the baselines'), which the projection scales from
 _STAGES = ('t_generate', 't_clip', 't_classify', 't_diagnostics', 't_metrics_vector_sq', 't_metrics_vector_hex', 't_metrics_sq4', 't_metrics_sq8', 't_metrics_sq', 't_metrics_hex')
 
 
 def init_worker() -> None:
-    """Load the grid cache into this worker once, warm the hex adjacency cache (and z7py's JIT) for every extent, and silence the warnings known to be benign here."""
+    """Load the grid cache into this worker once, load the numba kernels of the compact grids (neighbour tables, patch labelling) by running them on the smallest extent, and silence the warnings known to be benign here."""
     global _GRIDS
-    from grid_vs_vector import metrics
+    import hexlm
+    import sqlm
     _GRIDS = grids.load_all()
-    for grid_set in _GRIDS.values():
-        metrics._cached_dggs_neighbours(grid_set.hex_grid, 'z7string')
+    smallest = _GRIDS[min(_GRIDS)]
+    codes, uniques = np.zeros(smallest.N ** 2, dtype=np.int32), pd.Index([0])
+    hexlm.patches(grids.hex_compact(smallest, codes, uniques), 'class')
+    sqlm.patches(grids.square_compact(smallest, codes, uniques), 'class')
     warnings.filterwarnings('ignore', category=DeprecationWarning, message='.*ndimage.measurements.*')  # nlmpy.randomClusterNN
 
 
 def worker_task(cfg: dict[str, Any], replicate: int, samples_dir: str | None) -> dict[str, Any]:
     """Run one replicate in a worker and return plain data: its rows and diagnostics, or the error and its traceback."""
-    from grid_vs_vector import metrics  # imported here so that its hexlm patch is in place in every worker
+    from grid_vs_vector import metrics
     head = {'config_id': cfg['config_id'], 'family': cfg['family'], 'generator': cfg['generator'], 'replicate': replicate}
     t = time.perf_counter()
     try:
@@ -141,7 +146,7 @@ def run(configs: list[dict[str, Any]], paths: dict[str, Path], resume: bool, wor
 def collect(paths: dict[str, Path]) -> pd.DataFrame:
     """Concatenate the diagnostics shards into results/diagnostics.csv and return it."""
     shards = sorted(paths['diagnostics'].glob('*.csv'))
-    frame = pd.concat([pd.read_csv(s) for s in shards if s.stat().st_size > 1], ignore_index=True) if shards else pd.DataFrame()
+    frame = pd.concat([pd.read_csv(s, dtype={'config_id': str}) for s in shards if s.stat().st_size > 1], ignore_index=True) if shards else pd.DataFrame()
     if not frame.empty:
         frame = frame.sort_values(['config_id', 'replicate'], kind='mergesort')
     frame.to_csv(paths['results'] / 'diagnostics.csv', index=False)
@@ -151,16 +156,16 @@ def collect(paths: dict[str, Path]) -> pd.DataFrame:
 def projection(diagnostics: pd.DataFrame, all_configs: list[dict[str, Any]], workers: int) -> str:
     """Report the pilot's median time per stage and generator, and project the full run from it.
 
-    The cost of a replicate is taken as the pilot median of its generator at N = 16, scaled by (N / 16)² for the extent, which is what the per-cell overlays and metric loops scale with; the other factors (feature scale, element and shape size) are not modelled.
+    The cost of a replicate is taken as the pilot median of its generator at the baseline extent, scaled by (N / N_baseline)² for the extent, which is what the per-cell overlays and metric loops scale with; the other factors (feature scale, element and shape size) are not modelled.
     """
     ok = diagnostics[diagnostics['status'] == 'ok']
     stages = [s for s in _STAGES if s in ok.columns]
     by_generator = ok.groupby('generator')[stages + ['t_total']].median()
-    lines = ['Median wall time per replicate and stage (s), pilot at N = 16:', by_generator.round(3).to_string()]
+    lines = [f'Median wall time per replicate and stage (s), pilot at N = {_PILOT_N}:', by_generator.round(3).to_string()]
     total_cpu = 0.0
     for cfg in all_configs:
         median = by_generator['t_total'].get(cfg['generator'], by_generator['t_total'].max())
-        total_cpu += cfg['replicates'] * median * (cfg['params']['N'] / 16) ** 2
+        total_cpu += cfg['replicates'] * median * (cfg['params']['N'] / _PILOT_N) ** 2
     lines.append(f'Projected full run: {sum(c["replicates"] for c in all_configs)} tasks, {total_cpu / 3600:.2f} CPU-hours, '
                  f'~ {total_cpu / workers / 3600:.2f} h wall time on {workers} workers (N² cost model)')
     return '\n'.join(lines)

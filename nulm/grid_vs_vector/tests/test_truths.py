@@ -10,14 +10,15 @@ import vectlm
 
 
 def _configs_for_tests() -> list[dict]:
-    """Every generator's baseline at N = 8, plus a few demanding variants."""
+    """Every generator's baseline at the smallest extent, plus a few demanding variants."""
     all_configs = config.build_configs()
-    chosen = [c for c in all_configs if 'N' in c['factors'] and c['params']['N'] == 8]
+    levels = {f: spec['levels'] for f, spec in config.DESIGN['neutral']['factors'].items()}
+    chosen = [c for c in all_configs if 'N' in c['factors'] and c['params']['N'] == min(config.EXTENTS)]
     extra = [
         c for c in all_configs
-        if (c['generator'] == 'random' and c['params'].get('g_cells') == 0.5)
-        or (c['generator'] == 'randomRectangularCluster' and c['params'].get('minL_cells') == 1)
-        or (c['generator'] == 'randomElementNN' and c['params'].get('element_cells') == 256)
+        if (c['generator'] == 'random' and c['params'].get('g_cells') == min(levels['g_cells']))
+        or (c['generator'] == 'randomRectangularCluster' and c['params'].get('minL_cells') == min(levels['shape_size'])[0])
+        or (c['generator'] == 'randomElementNN' and c['params'].get('element_cells') == max(levels['element_cells']))
         or (c['generator'] == 'stripes' and c['params'].get('bearing_deg') == 30)
         or (c['generator'] == 'rings' and c['params']['k'] == 5)
         or (c['generator'] == 'mpd' and c['params']['k'] == 8)
@@ -55,7 +56,7 @@ def test_proportions_meet_targets_in_large_smooth_case():
     planar_k5 = next(c for c in all_configs if c['generator'] == 'planarGradient' and c['params']['k'] == 5)
     mpd_minority = next(c for c in all_configs if c['generator'] == 'mpd' and c['params']['weights'] == [0.9, 0.1])
     for base in (planar_k5, mpd_minority):
-        cfg = {**base, 'params': {**base['params'], 'N': 32}}
+        cfg = {**base, 'params': {**base['params'], 'N': max(config.EXTENTS)}}
         truth, g = _generate(cfg)
         footprints = truths.footprint_union(g)
         within = shapely.area(shapely.intersection(truth.geometry.to_numpy(), footprints))

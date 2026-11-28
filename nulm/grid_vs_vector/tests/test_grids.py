@@ -34,6 +34,9 @@ def test_grids():
         assert footprint.geom_type == 'Polygon' and footprint.is_valid and len(footprint.interiors) == 0
         assert abs(footprint.area / (N * N * config.CELL_SIZE ** 2 * config.AREAL_SCALE) - 1) < 1e-3
         assert abs(g.square_footprint.area / (N * N * config.CELL_SIZE ** 2) - 1) < 1e-9
+        # the hex cells are chosen by Chebyshev distance from the square footprint's centre, so both footprints cover the same square
+        assert footprint.hausdorff_distance(g.square_footprint) < 2 * config.CELL_SIZE
+        assert g.hex_footprint.symmetric_difference(g.square_footprint).area < 4 * N * config.CELL_SIZE ** 2
 
         vertices = np.vstack([shapely.get_coordinates(g.square_footprint), shapely.get_coordinates(footprint)])
         assert math.isclose(g.r_max, np.hypot(*(vertices - C).T).max())

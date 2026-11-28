@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import shapely
 from dggrid4py import DGGRIDv7, authalic_to_geodetic, geodetic_to_authalic
 from shapely.geometry import Point, Polygon
@@ -38,6 +39,19 @@ class GridSet:
     hex_footprint: Polygon
     r_max: float
     clip_radius: float
+    square_layout: tuple[int, int, float, float]  # n_rows, n_cols, x0, y0 of the square grid, for squlm.SquareGrid
+    hex_lonlat: np.ndarray  # (N², 7, 2) closed rings of hex_grid, in its native coordinates, for hexulm.HexGrid
+    hex_z7: np.ndarray  # Z7 strings of hex_grid as fixed-width bytes, for hexulm.HexGrid
+
+
+def square_compact(grids: 'GridSet', codes: np.ndarray, uniques: pd.Index) -> squlm.SquareGrid:
+    """The square grid as a squlm.SquareGrid with the given class codes (into uniques), whose cells are identical to square_grid's; sqlm computes its adjacency and patches once and keeps them with it."""
+    return squlm.SquareGrid(*grids.square_layout, grids.cell_size, grids.square_grid.crs, codes, uniques, 'class')
+
+
+def hex_compact(grids: 'GridSet', codes: np.ndarray, uniques: pd.Index) -> hexulm.HexGrid:
+    """The hex grid as a hexulm.HexGrid with the given class codes (into uniques), whose cells are identical to hex_grid's; hexlm computes its adjacency, patches and geodesic measures once and keeps them with it."""
+    return hexulm.HexGrid(grids.hex_z7, grids.hex_lonlat, codes, uniques, 'class')
 
 
 def _lat_transform(geoms: np.ndarray, func) -> np.ndarray:
@@ -109,21 +123,30 @@ def build(N: int, C: tuple[float, float]) -> GridSet:
     central = square[(square['row'] == N // 2) & (square['col'] == N // 2)].geometry.iloc[0].centroid
     assert math.hypot(central.x - cx, central.y - cy) < 1e-6, 'the central square cell is not centred on C'
 
-    # ---- hex grid: the N² cells nearest C
-    clip_radius = 0.8 * N * c + 3 * get_cls_m(config.RESOLUTION)
-    disc = Point(C).buffer(clip_radius, quad_segs=64)
+    # ---- hex grid: the N² cells nearest the square footprint's centre S in the Chebyshev (square) distance max(|dx|, |dy|),
+    # so that the hex footprint covers the square footprint up to its jagged edges; S is C for odd N and C − (c/2, c/2) for even N
+    sx, sy = cx + (lo + hi) / 2, cy + (lo + hi) / 2
+    cls = get_cls_m(config.RESOLUTION)
+    clip_radius = math.sqrt(2) * (N / 2 + 1) * c + 3 * cls  # the corner of the square of half-side (N/2 + 1)·c, plus DGGRID's edge margin
+    disc = Point(sx, sy).buffer(clip_radius, quad_segs=64)
     cells = _dggrid_cells(_3301_to_authalic(np.array([disc]))[0])
     projected = _authalic_to_3301(cells.geometry.to_numpy())
     centroids = shapely.centroid(projected)
-    cells['_dist'] = np.round(np.hypot(shapely.get_x(centroids) - cx, shapely.get_y(centroids) - cy), 3)
+    x, y = shapely.get_x(centroids), shapely.get_y(centroids)
+    cells['_cheb'] = np.round(np.maximum(np.abs(x - sx), np.abs(y - sy)), 3)
+    cells['_euclid'] = np.round(np.hypot(x - sx, y - sy), 3)  # fills a partly taken outermost layer from the middle of each side outwards
+    cells['_dist_C'] = np.round(np.hypot(x - cx, y - cy), 3)
     cells['_3301'] = projected
-    cells = cells.sort_values(['_dist', 'z7string'], kind='mergesort').iloc[:N * N].reset_index(drop=True)
+    cells = cells.sort_values(['_cheb', '_euclid', 'z7string'], kind='mergesort').iloc[:N * N]
+    last_cheb = cells['_cheb'].iloc[-1]
+    cells = cells.sort_values(['_dist_C', 'z7string'], kind='mergesort').reset_index(drop=True)  # cell 0 contains C, the rest by distance from C
     hex_3301 = gpd.GeoDataFrame({'z7string': cells['z7string']}, geometry=cells['_3301'].to_numpy(), crs=config.CRS)
     hex_4326 = gpd.GeoDataFrame({'z7string': cells['z7string']}, geometry=cells.geometry.to_numpy(), crs=4326)
 
     assert len(hex_4326) == N * N, f'DGGRID returned only {len(hex_4326)} cells within the clip radius'
     assert hex_3301.geometry.iloc[0].contains(Point(C)), 'the nearest hex cell does not contain C'
-    assert cells['_dist'].iloc[-1] <= clip_radius - 2 * get_cls_m(config.RESOLUTION), 'the last hex cell is not 2 cells inside the clip radius'
+    # every cell within Chebyshev distance last_cheb of S lies within √2·last_cheb of it, which must be 2 cells inside the clip radius
+    assert math.sqrt(2) * last_cheb <= clip_radius - 2 * cls, 'the last hex cell is not 2 cells inside the clip radius'
     assert all(len(g.exterior.coords) == 7 for g in hex_4326.geometry), 'not every hex cell has 6 vertices'
 
     # ---- footprints and r_max
@@ -131,10 +154,20 @@ def build(N: int, C: tuple[float, float]) -> GridSet:
     hex_footprint = _clean_union(hex_3301.geometry.to_numpy(), c ** 2)
     target = N * N * c ** 2 * config.AREAL_SCALE
     assert abs(hex_footprint.area / target - 1) < 1e-3, f'hex footprint area {hex_footprint.area:.3f} vs {target:.3f}'
+    assert hex_footprint.hausdorff_distance(square_footprint) < 2 * c, 'the hex footprint does not follow the square footprint'
     vertices = np.vstack([shapely.get_coordinates(square_footprint), shapely.get_coordinates(hex_footprint)])
     r_max = float(np.hypot(vertices[:, 0] - cx, vertices[:, 1] - cy).max())
 
-    return GridSet(N, c, C, square, hex_4326, hex_3301, square_footprint, hex_footprint, r_max, clip_radius)
+    # ---- the arrays the compact grids are built from, checked to reproduce the cells exactly
+    x0, y0 = square.total_bounds[:2]  # the corner of cell (0, 0), as squlm.grid computed it
+    square_layout = (N, N, float(x0), float(y0))
+    hex_lonlat = shapely.get_coordinates(shapely.get_exterior_ring(hex_4326.geometry.to_numpy())).reshape(N * N, 7, 2)
+    hex_z7 = hex_4326['z7string'].to_numpy().astype('S')
+    grid_set = GridSet(N, c, C, square, hex_4326, hex_3301, square_footprint, hex_footprint, r_max, clip_radius, square_layout, hex_lonlat, hex_z7)
+    no_class = np.full(N * N, -1, dtype=np.int32), pd.Index([], dtype='int64')
+    assert shapely.equals_exact(square_compact(grid_set, *no_class).cells(), square.geometry.to_numpy(), 0).all(), 'the compact square grid differs from squlm.grid'
+    assert shapely.equals_exact(hex_compact(grid_set, *no_class).to_geodataframe().geometry.to_numpy(), hex_4326.geometry.to_numpy(), 0).all(), 'the compact hex grid differs from DGGRID'
+    return grid_set
 
 
 def cache_path(N: int):

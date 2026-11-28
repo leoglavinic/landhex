@@ -23,7 +23,7 @@ REFERENCE_LONLAT = (26.7224, 58.3806)  # Tartu Town Hall Square
 RESOLUTION = 14
 CELL_AREA_M2 = get_cell_area_m2(RESOLUTION)
 CELL_SIZE = math.sqrt(CELL_AREA_M2)  # c, the side of a square with the area of one IGEO7 cell
-EXTENTS = (8, 16, 32)
+EXTENTS = (32, 64, 128)
 AREAL_SCALE = 0.999890  # of EPSG:3301 at Tartu, see the brief
 
 # ======== RANDOMNESS ========
@@ -68,7 +68,7 @@ UNIFORM_GENERATORS = ('stripes', 'rings')
 DESIGN: dict[str, dict[str, Any]] = {
     'neutral': {
         'replicates': N_REPLICATES,
-        'baseline': {'N': 16, 'k': 2, 'weights': (0.5, 0.5)},
+        'baseline': {'N': 64, 'k': 2, 'weights': (0.5, 0.5)},
         'generator_baseline': {
             'random': {'g_cells': 4},
             'mpd': {'g_cells': 4, 'h': 0.5},
@@ -82,17 +82,17 @@ DESIGN: dict[str, dict[str, Any]] = {
             'k': {'levels': (2, 3, 5, 8), 'applies_to': NEUTRAL_GENERATORS},
             'minority_share': {'levels': (0.1, 0.2, 0.3, 0.4, 0.5), 'applies_to': NEUTRAL_GENERATORS},
             'N': {'levels': EXTENTS, 'applies_to': NEUTRAL_GENERATORS},
-            'g_cells': {'levels': (0.5, 1, 2, 4, 8), 'applies_to': LATTICE_GENERATORS},
+            'g_cells': {'levels': (2, 4, 8), 'applies_to': LATTICE_GENERATORS},
             'element_cells': {'levels': (1, 4, 16, 64, 256), 'applies_to': ('randomElementNN',)},
             'shape_size': {'levels': ((1, 4), (2, 8), (4, 16)), 'applies_to': PAINTER_GENERATORS},
             'h': {'levels': (0, 0.25, 0.5, 0.75, 1), 'applies_to': ('mpd',)},
             'p': {'levels': (0.1, 0.2, 0.3, 0.4, 0.5), 'applies_to': ('randomClusterNN',)},
         },
-        'expected_counts': {'random': 14, 'planarGradient': 10, 'edgeGradient': 10, 'distanceGradient': 10, 'mpd': 18, 'randomRectangularCluster': 12, 'randomHexCluster': 12, 'randomElementNN': 14, 'randomClusterNN': 18},
+        'expected_counts': {'random': 12, 'planarGradient': 10, 'edgeGradient': 10, 'distanceGradient': 10, 'mpd': 16, 'randomRectangularCluster': 12, 'randomHexCluster': 12, 'randomElementNN': 14, 'randomClusterNN': 16},
     },
     'uniform': {
         'replicates': 1,
-        'baseline': {'N': 16, 'k': 2, 'weights': (0.5, 0.5), 'w_cells': 2},
+        'baseline': {'N': 64, 'k': 2, 'weights': (0.5, 0.5), 'w_cells': 2},
         'generator_baseline': {'stripes': {'bearing_deg': 0}, 'rings': {}},
         'factors': {
             'w_cells': {'levels': (0.5, 0.75, 1, 1.5, 2, 3, 4), 'applies_to': UNIFORM_GENERATORS},
@@ -189,14 +189,14 @@ def baseline_json(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def check_design(configs: list[dict[str, Any]], design: dict[str, dict[str, Any]] = DESIGN) -> None:
-    """Assert the number of configurations per generator and family that the brief states (118 neutral, 31 uniform)."""
+    """Assert the number of configurations per generator and family that the brief states (112 neutral, 31 uniform)."""
     for family, spec in design.items():
         counts = {g: sum(c['family'] == family and c['generator'] == g for c in configs) for g in spec['generator_baseline']}
         assert counts == spec['expected_counts'], f'{family}: {counts} != {spec["expected_counts"]}'
     n_neutral = sum(c['family'] == 'neutral' for c in configs)
     n_uniform = sum(c['family'] == 'uniform' for c in configs)
-    assert n_neutral == 118 and n_uniform == 31, (n_neutral, n_uniform)
-    assert sum(c['replicates'] for c in configs) == 118 * N_REPLICATES + 31
+    assert n_neutral == 112 and n_uniform == 31, (n_neutral, n_uniform)
+    assert sum(c['replicates'] for c in configs) == 112 * N_REPLICATES + 31
 
 
 def pilot_configs(configs: list[dict[str, Any]], replicates: int = 3) -> list[dict[str, Any]]:

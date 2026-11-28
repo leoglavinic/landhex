@@ -48,20 +48,21 @@ hexlm still measures hex lengths and areas geodesically, as designed. The ~1.1 �
 - **Cell side:** c = √(`z7py.get_cell_area_m2(14)`) ≈ 8.672 m, where the cell area is ≈ 75.2 m².
 - **Resolution:** IGEO7 is used at resolution 14 only.
 
-### 2.3 Grids (built once per extent N ∈ {8, 16, 32} and cached)
+### 2.3 Grids (built once per extent N ∈ {32, 64, 128} and cached)
 - **Square grid:** N × N cells built with `squlm.grid(bounds, c, crs=3301)`. Lay it out so that cell `(row, col) = (N//2, N//2)` has its centroid exactly at C:
   - x from Cx − (N//2 + 0.5)·c to Cx + (N − N//2 − 0.5)·c;
   - y likewise.
 
   Assert that the grid has exactly N² cells and that every cell's area is c² (relative tolerance 1e-9).
-- **Hex grid:** the N² IGEO7 res-14 cells closest to C.
-  1. Generate cells with `DGGRIDv7.grid_cell_polygons_for_extent`, as `hexulm.from_polygons` does, clipped to a disc around C of radius ≥ 0.8·N·c + 3·`get_cls_m(14)`. The margin is there because DGGRID's clipping misses edge cells.
-  2. Sort by the planar 3301 distance from each cell's centroid to C. Round distances to 1 mm and break ties by `z7string`.
-  3. Take the first N².
+- **Hex grid:** the N² IGEO7 res-14 cells closest to S, the centre of the square footprint, in the **Chebyshev (square) distance** max(|dx|, |dy|), so that the hex footprint covers the same square as the square grid, up to its jagged edges, and the two grids differ only in their tessellation, not in the window they sample. S is C for odd N and C − (c/2, c/2) for even N.
+  1. Generate cells with `DGGRIDv7.grid_cell_polygons_for_extent`, as `hexulm.from_polygons` does, clipped to a disc around S of radius √2·(N/2 + 1)·c + 3·`get_cls_m(14)`, which holds the square of half-side (N/2 + 1)·c. The margin is there because DGGRID's clipping misses edge cells.
+  2. Sort by the Chebyshev distance in 3301 from each cell's centroid to S, then by the Euclidean distance to S, so that a partly taken outermost layer fills from the middle of each side outwards. Round distances to 1 mm and break remaining ties by `z7string`.
+  3. Take the first N², so that the hex grid has exactly as many cells as the square grid. Then order them by distance to C, so that the first cell contains C.
   4. Assert the following:
      - the first cell contains C;
-     - the N²-th cell lies at least 2 cells inside the clip radius, so that no closer cell can have been missed;
-     - every hex polygon has 6 vertices (no pentagons near Tartu).
+     - √2 times the N²-th cell's Chebyshev distance lies at least 2 cells inside the clip radius, so that no closer cell can have been missed;
+     - every hex polygon has 6 vertices (no pentagons near Tartu);
+     - the Hausdorff distance between the hex and square footprints is below 2·c.
 
   Keep the hex grid in EPSG:4326 with a `z7string` column, which is what hexlm uses, plus a 3301 copy for overlays and plots.
 - **Footprints:**
@@ -213,7 +214,7 @@ The design varies **one factor at a time** around a baseline. Generate it as a s
 For every configuration, store each spatial parameter both in cells and in metres (× c), and report it **in metres** in all outputs.
 
 ### 7.1 Neutral landscapes (50 replicates each)
-**Baseline:** N = 16, k = 2 classes, equal proportions, g/c = 4.
+**Baseline:** N = 64, k = 2 classes, equal proportions, g/c = 4.
 
 The generator-specific parameters at baseline are:
 - `mpd`: h = 0.5;
@@ -227,43 +228,43 @@ The generators are `random`, `planarGradient`, `edgeGradient`, `distanceGradient
 |---|---|---|
 | Number of classes k | 2, 3, 5, 8, always with equal proportions | all |
 | Minority share (k = 2 only; class 1 is the minority) | 0.1, 0.2, 0.3, 0.4, 0.5 | all |
-| Extent N | 8, 16, 32 | all |
-| Feature scale g/c | 0.5, 1, 2, 4, 8 | `random`, `mpd`, `randomClusterNN` |
+| Extent N | 32, 64, 128 | all |
+| Feature scale g/c | 2, 4, 8 | `random`, `mpd`, `randomClusterNN` |
 | Element size (cells per element) | 1, 4, 16, 64, 256 | `randomElementNN` |
 | Shape size minL–maxL (cells) | 1–4, 2–8, 4–16 | `randomRectangularCluster`, `randomHexCluster` |
 | `h` | 0, 0.25, 0.5, 0.75, 1 | `mpd` |
 | `p` | 0.1, 0.2, 0.3, 0.4, 0.5 | `randomClusterNN` |
 
-That gives 118 configurations × 50 replicates = **5,900 replicates**:
+That gives 112 configurations × 50 replicates = **5,600 replicates**:
 
 | Generator | Configurations |
 |---|---|
-| `random` | 14 |
+| `random` | 12 |
 | `planarGradient`, `edgeGradient`, `distanceGradient` | 10 each |
-| `mpd` | 18 |
+| `mpd` | 16 |
 | `randomRectangularCluster` | 12 |
 | `randomHexCluster` | 12 |
 | `randomElementNN` | 14 |
-| `randomClusterNN` | 18 |
+| `randomClusterNN` | 16 |
 
 Assert this count.
 
 ### 7.2 Uniform landscapes (one run each, deterministic)
-**Baseline:** w = 2 cells, k = 2, β = 0° (stripes only), N = 16.
+**Baseline:** w = 2 cells, k = 2, β = 0° (stripes only), N = 64.
 
 | Factor | Levels | Applies to |
 |---|---|---|
 | Width w (cells) | 0.5, 0.75, 1, 1.5, 2, 3, 4 | rings, stripes |
 | Number of classes k | 2, 3, 5 | rings, stripes |
 | Bearing β | 0°, 10°, …, 90° | stripes |
-| Extent N | 8, 16, 32 | rings, stripes |
+| Extent N | 32, 64, 128 | rings, stripes |
 
 That gives 20 stripe configurations and 11 ring configurations, **31 in total**. Assert this count.
 
 ### 7.3 Expected degenerate configurations
 These are expected and must **not** crash; record NaN where a metric is undefined.
 
-- At N = 8, and at N = 16 with large features (g/c = 8, element size 64–256, shape sizes 4–16), landscapes will often contain only 1–3 patches, or a single class.
+- With the largest features (g/c = 8, element size 64–256, shape sizes 4–16) and with strongly unequal proportions, landscapes can contain few patches, or a single class; at the extents N ≥ 32 this is rarer than it was at N = 8 and 16.
 - ENN_MN is undefined when no class has two patches.
 - PAFRAC needs at least 10 patches.
 - ED and SHDI are 0 for a single-class landscape.
@@ -285,7 +286,7 @@ These are expected and must **not** crash; record NaN where a metric is undefine
 
 ## 9. Stages, parallelisation and performance
 
-1. **Stage 0, `grids.py`** (serial, run once): build and cache the grids, footprints, C and r_max for N = 8, 16, 32. Print the checks from §2.3.
+1. **Stage 0, `grids.py`** (serial, run once): build and cache the grids, footprints, C and r_max for N = 32, 64, 128. Print the checks from §2.3.
 2. **Stage 1, `run.py`** (parallel):
    - **Tasks:** one task per (configuration, replicate); the uniform configurations are tasks with `replicate = 0`. Sort the tasks by estimated cost (N² first), largest first, for load balancing.
    - **Executor:** `concurrent.futures.ProcessPoolExecutor(max_workers=os.cpu_count() - 1, initializer=...)`. The initializer loads the grid cache **once per worker** into a module global. Never pickle grids into each task.
@@ -301,7 +302,7 @@ These are expected and must **not** crash; record NaN where a metric is undefine
 4. **Stage 3, `analysis.py`:** pandas only, run serially.
 
 **Performance notes:**
-- Landscapes have at most 1,024 cells, so per-replicate cost should be dominated by the overlays in `_assign_majority`, the truth construction (contouring, painter's algorithm) and hexlm's geodesic loops.
+- Landscapes have at most 16,384 cells (N = 128; 4,096 at the baseline). The grids are handled as the nulm modules' compact grids (`squlm.SquareGrid`, `hexulm.HexGrid`), so that sqlm and hexlm derive adjacency, patches and geodesic measures once per grid rather than once per metric, and cells are classified with `_gridcore.MajorityClassifier`, which intersects only the cells a truth boundary crosses. The top-two margins diagnostic likewise intersects only those cells, found segment by segment. Per-replicate cost is then dominated by the truth construction (contouring, painter's algorithm), the clipping and the vector metrics.
 - Pre-cut the truth with `clip_by_rect` before any overlay.
 - Keep the fine sampling lattice no finer than the t in §4.1 says.
 - Don't optimise the nulm modules unless the pilot shows they dominate. If you do optimise them, outputs must stay identical: test this against the pre-change outputs.
@@ -361,48 +362,31 @@ One section per configuration, grouped by family, then generator, then the facto
 
 ## 12. Analysis (`analysis.py`)
 
-### 12.1 Errors against the truth
-- **Pairs:** `sq4`–`vector_sq`, `sq8`–`vector_sq`, `sq`–`vector_sq` (SHDI, ED) and `hex`–`vector_hex`.
-- **Error columns per replicate:**
-  - `abs_err` = grid − truth;
-  - `rel_err` = (grid − truth) / truth;
-  - `log_ratio` = ln(grid / truth).
+### 12.1 Signed error against the truth
+- **Pairs:** `sq4`–`vector_sq`, `sq8`–`vector_sq` and `hex`–`vector_hex`; for SHDI and ED, where rook and queen adjacency agree, `sq`–`vector_sq` and `hex`–`vector_hex`.
+- **Signed error per replicate:**
+  - `log_ratio` = ln(grid / truth) for NP, PD, AREA_MN, ED, SHAPE_MN_CIRC and ENN_MN (positive, ratio-scale metrics; NaN when either value is ≤ 0 or NaN);
+  - `difference` = grid − truth for SHDI (may be 0, already logarithmic) and PAFRAC (a dimension between 1 and 2).
+- **Grid-only metrics (PLADJ, SHAPE_MN_LAT):** no truth; per replicate, the paired differences of the values `hex − sq4`, `hex − sq8` and `sq4 − sq8`.
 
-  `log_ratio` is NaN when either value is ≤ 0 or NaN; flag those rows.
-- **Primary error measure:** `log_ratio` for NP, PD, AREA_MN, ED, SHAPE_MN_CIRC and ENN_MN; `abs_err` for SHDI and PAFRAC.
-- **Expected redundancy:** at landscape level, with no background, PD and AREA_MN errors mirror NP. Report them anyway, and verify the identity numerically as a sanity check.
+### 12.2 Description (all configurations)
+Per (grid or comparison, configuration, metric): replicates, n (defined values), mean, SD, median, quartiles and IQR, in `tables/error_summary.csv` and `tables/grid_difference_summary.csv`; box plots in `figures/analysis/boxplots/{family}_{generator}_{metric}.png`, the uniform landscapes as single points.
 
-### 12.2 Summaries and tests
-- **Per (config, paradigm, metric):**
-  - bias (mean error);
-  - SD;
-  - RMSE;
-  - MAE;
-  - definedness rate (the share of non-NaN replicates);
-  - win rate (the share of replicates in which this paradigm has the smallest |error| among the paradigms compared; count ties as split).
+### 12.3 Tests (neutral configurations)
+- Paired two-sided `scipy.stats.wilcoxon` per (configuration, metric), on the replicates where both sides are defined; zero differences are dropped (scipy's default), and both n_pairs and n_nonzero are reported.
+  - **Accuracy:** on |error|, `hex` against `sq4` and `hex` against `sq8` (`hex` against `sq` for SHDI and ED).
+  - **Grid-only metrics:** on the values, `hex` against `sq4`, `hex` against `sq8` and `sq4` against `sq8`.
+- **Multiple testing:** Benjamini–Hochberg over all tests together; significant at p_BH < 0.05.
+- **Effect size:** the share of replicates in which the first grid wins (smaller |error|; for the grid-only metrics, the higher value), ties counting half; also the median paired difference.
+- Results in `tables/tests.csv`; per metric and comparison, the number of configurations favouring each side, not significant or not testable, in `tables/test_counts.csv`.
+- The uniform landscapes have one run per configuration and are not tested.
 
-  Write these to `tables/summary.csv`.
-- **Tests (neutral only):** restrict to replicates where all compared paradigms are defined.
-  - Metrics with three paradigms: `scipy.stats.friedmanchisquare` on |error| across `sq4`, `sq8` and `hex`, then pairwise `scipy.stats.wilcoxon` tests with a hand-implemented Holm correction within each (config, metric).
-  - SHDI and ED: a single Wilcoxon test, `sq` against `hex`.
-
-  Write the results to `tables/tests.csv`. Skip the mixed model, as statsmodels isn't available.
-- **Uniform landscapes** get errors and summaries but no tests.
-
-### 12.3 Grid against grid (PLADJ, SHAPE_MN_LAT; also computed for every other metric)
-Per replicate, compute the pairwise differences `sq4 − hex`, `sq8 − hex` and `sq4 − sq8`. Summarise them as in §12.2, and test them with paired Wilcoxon tests plus Holm correction. Write the results to `tables/grid_vs_grid.csv`.
-
-### 12.4 Diagnostics
-- `vector_sq` against `vector_hex`, per metric. This shows how much the footprint shape alone changes the truth.
+### 12.4 Diagnostics (internal, `tables/diagnostics/`)
+- The PD × AREA_MN = 100 identity and the mirroring of the PD, AREA_MN and NP errors.
+- `vector_sq` against `vector_hex`, per metric.
 - PLAND drift (grid against truth) per class.
-- The share of replicates where `np_point_adj` ≠ NP. This should be ≈ 0; list any exceptions.
+- The share of replicates where `np_point_adj` ≠ NP, with the exceptions.
 - `n_tied_cells` per uniform configuration.
-
-### 12.5 Analysis figures (`figures/analysis/`)
-- **Error against factor:** for each generator and each of its varied factors, plot the median primary error per paradigm, with IQR bands, against the factor level. Spatial factors go on the x-axis in metres. Use one panel per metric and draw a zero line.
-- **Win rates:** bar charts of win rate per paradigm and metric, aggregated over all neutral configurations and also per generator.
-- **Uniform landscapes:** error against width, bearing, k and N, as lines per paradigm and metric.
-- **Grid against grid:** box plots of the pairwise differences for PLADJ and SHAPE_MN_LAT per configuration.
 
 ## 13. Validation and tests (`tests/`, pytest)
 1. **Grids:** the checks in §2.3, i.e. cell counts, areas, that C sits in the central cell in both grids, and the cleanliness of the hex footprint.

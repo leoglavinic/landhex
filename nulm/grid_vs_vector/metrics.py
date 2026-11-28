@@ -1,6 +1,8 @@
 """
 The paradigm × metric table of the grid vs. vector experiment (brief §6) and the per-replicate pipeline (brief §5) that produces its long-format rows.
 
+The grids are classified into squlm.SquareGrid and hexulm.HexGrid objects rather than GeoDataFrames, as the nulm modules' compact from_polygons builds them: sqlm and hexlm then derive each grid's adjacency, patches and geodesic measures once, on the first metric, and reuse them in the others, with the same results as on a GeoDataFrame.
+
 Units are those the nulm modules return: SHDI, SHAPE_MN_*, PAFRAC unitless, NP a count, PD patches per 100 ha, AREA_MN ha, ED m/ha, PLADJ a fraction, ENN_MN m (see config.METRIC_UNITS). All metrics are taken at landscape level (class_value=None, class_column='class').
 """
 
@@ -14,30 +16,15 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
-from grid_vs_vector import config, sampling, truths
+from grid_vs_vector import config, grids as grids_module, sampling, truths
 from grid_vs_vector.grids import GridSet
 import hexlm
 import hexulm
 import sqlm
+import squlm
 import vectlm
 
 MIN_PATCHES = 10
-
-_NEIGHBOURS_CACHE: dict[tuple, dict] = {}
-
-
-def _cached_dggs_neighbours(gdf: gpd.GeoDataFrame, z7string: str) -> dict:
-    """hexulm._dggs_neighbours, memoised on the cells' row labels and z7strings, its only inputs.
-
-    Every replicate of an extent uses the same hex grid, but hexlm recomputes its adjacency in every metric, and each z7py.get_neighbours call carries a per-call numba dispatch overhead that made the hex metrics ~90 % of a replicate's time. The cached mapping is the very object the uncached function returned, and hexlm only reads it, so the metrics are unchanged; the nulm modules themselves are not modified.
-    """
-    key = (tuple(gdf.index), tuple(gdf[z7string]))
-    if key not in _NEIGHBOURS_CACHE:
-        _NEIGHBOURS_CACHE[key] = hexulm._dggs_neighbours(gdf, z7string)
-    return _NEIGHBOURS_CACHE[key]
-
-
-hexlm._dggs_neighbours = _cached_dggs_neighbours
 
 
 def _safe(func: Callable[[], float]) -> float:
@@ -62,8 +49,8 @@ def vector_metrics(gdf: gpd.GeoDataFrame) -> dict[str, float]:
     }
 
 
-def square_metrics(grid: gpd.GeoDataFrame, eight_adj: bool) -> dict[str, float]:
-    """The adjacency-dependent metrics of the classified square grid, sq4 (rook) or sq8 (queen)."""
+def square_metrics(grid: squlm.SquareGrid | gpd.GeoDataFrame, eight_adj: bool) -> dict[str, float]:
+    """The adjacency-dependent metrics of the classified square grid, sq4 (rook) or sq8 (queen); a SquareGrid keeps its adjacency and patches for the next call."""
     return {
         'NP': float(sqlm.patches(grid, 'class', eight_adj=eight_adj).nunique()),
         'PD': sqlm.patch_density(grid, None, 'class', eight_adj=eight_adj),
@@ -76,7 +63,7 @@ def square_metrics(grid: gpd.GeoDataFrame, eight_adj: bool) -> dict[str, float]:
     }
 
 
-def square_free_metrics(grid: gpd.GeoDataFrame) -> dict[str, float]:
+def square_free_metrics(grid: squlm.SquareGrid | gpd.GeoDataFrame) -> dict[str, float]:
     """The metrics of the classified square grid that do not depend on adjacency ('sq', 4 = 8), with eight_adj left at its default."""
     return {
         'SHDI': sqlm.shannon_diversity_index(grid, 'class'),
@@ -84,8 +71,8 @@ def square_free_metrics(grid: gpd.GeoDataFrame) -> dict[str, float]:
     }
 
 
-def hex_metrics(grid: gpd.GeoDataFrame) -> dict[str, float]:
-    """The metrics of the classified hex grid, in EPSG:4326 with a z7string column."""
+def hex_metrics(grid: hexulm.HexGrid | gpd.GeoDataFrame) -> dict[str, float]:
+    """The metrics of the classified hex grid: a HexGrid, or a GeoDataFrame in EPSG:4326 with a z7string column."""
     with warnings.catch_warnings():
         # hexlm works in longitude/latitude by design and measures geodesically; geopandas' planar-geometry warnings are benign there
         warnings.filterwarnings('ignore', message='.*[Gg]eographic CRS.*', category=UserWarning)
@@ -138,19 +125,17 @@ def run_replicate(cfg: dict[str, Any], replicate: int, grids: GridSet, samples_d
     timings['t_clip'] = time.perf_counter() - t
 
     t = time.perf_counter()
-    square = grids.square_grid.copy()
-    hex_3301 = grids.hex_grid_3301.copy()
-    square_pre = sampling.prefilter(truth, square, grids.cell_size)
-    hex_pre = sampling.prefilter(truth, hex_3301, grids.cell_size)
-    square['class'] = sampling.classify(square, square_pre)
-    hex_3301['class'] = sampling.classify(hex_3301, hex_pre)
-    hex_4326 = grids.hex_grid.copy()
-    hex_4326['class'] = hex_3301['class'].to_numpy()
+    square_cells = grids.square_grid.geometry.to_numpy()
+    hex_cells = grids.hex_grid_3301.geometry.to_numpy()
+    square_pre = sampling.prefilter(truth, square_cells, grids.cell_size)
+    hex_pre = sampling.prefilter(truth, hex_cells, grids.cell_size)
+    square = grids_module.square_compact(grids, *sampling.classify_codes(square_cells, square_pre))
+    hexes = grids_module.hex_compact(grids, *sampling.classify_codes(hex_cells, hex_pre))
     timings['t_classify'] = time.perf_counter() - t
 
     t = time.perf_counter()
-    margins_sq = sampling.top_two_margins(square, square_pre)
-    margins_hex = sampling.top_two_margins(hex_3301, hex_pre)
+    margins_sq = sampling.top_two_margins(square_cells, square_pre)
+    margins_hex = sampling.top_two_margins(hex_cells, hex_pre)
     # snapping the truth to the precision grid moves an edge by up to half of it, which shifts a cell's class areas by up to ~PRECISION / c relative to the cell
     near_rtol = 2 * truths.PRECISION / grids.cell_size
     diag = {
@@ -163,7 +148,7 @@ def run_replicate(cfg: dict[str, Any], replicate: int, grids: GridSet, samples_d
         **_pland('vector_sq', sampling.class_proportions(vector_sq['class'], vector_sq.area.to_numpy()), k),
         **_pland('vector_hex', sampling.class_proportions(vector_hex['class'], vector_hex.area.to_numpy()), k),
         **_pland('sq', sampling.class_proportions(square['class']), k),
-        **_pland('hex', sampling.class_proportions(hex_3301['class']), k),
+        **_pland('hex', sampling.class_proportions(hexes['class']), k),
     }
     timings['t_diagnostics'] = time.perf_counter() - t
 
@@ -174,7 +159,7 @@ def run_replicate(cfg: dict[str, Any], replicate: int, grids: GridSet, samples_d
         ('sq4', lambda: square_metrics(square, eight_adj=False)),
         ('sq8', lambda: square_metrics(square, eight_adj=True)),
         ('sq', lambda: square_free_metrics(square)),
-        ('hex', lambda: hex_metrics(hex_4326)),
+        ('hex', lambda: hex_metrics(hexes)),
     ):
         t = time.perf_counter()
         results[paradigm] = compute()
@@ -183,7 +168,9 @@ def run_replicate(cfg: dict[str, Any], replicate: int, grids: GridSet, samples_d
     diag['np_vector_hex'] = results['vector_hex']['NP']
 
     if samples_dir is not None and replicate == 0:
-        write_sample(samples_dir / f'{cfg["config_id"]}.gpkg', vector_sq, vector_hex, square, hex_3301)
+        square_gdf = grids.square_grid.assign(**{'class': square['class'].array})
+        hex_gdf = grids.hex_grid_3301.assign(**{'class': hexes['class'].array})
+        write_sample(samples_dir / f'{cfg["config_id"]}.gpkg', vector_sq, vector_hex, square_gdf, hex_gdf)
 
     head = {'config_id': cfg['config_id'], 'family': cfg['family'], 'generator': cfg['generator'], 'replicate': replicate}
     rows = [

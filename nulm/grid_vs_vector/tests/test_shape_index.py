@@ -1,5 +1,5 @@
 """
-Brief §13.2: the new mean_shape_index_circle functions, and edge_density left bit-identical by factoring out hexlm's geodesic side lengths.
+Brief §13.2: the new mean_shape_index_circle functions, and edge_density kept within 1e-9 of its stored reference values (bit-identical until hexlm's geodesic side lengths were vectorised).
 """
 
 import json
@@ -12,7 +12,7 @@ import shapely
 from shapely.geometry import Polygon
 from z7py import get_cell_area_m2, get_z7string_resolution
 
-from grid_vs_vector import grids
+from grid_vs_vector import config, grids
 from grid_vs_vector.tests import make_edge_density_reference as reference
 import hexlm
 import hexulm
@@ -20,8 +20,10 @@ import sqlm
 import squlm
 import vectlm
 
+N_SMALL = min(config.EXTENTS)  # the cheapest cached extent
 
-def _classified_square(N: int = 16, seed: int = 1) -> gpd.GeoDataFrame:
+
+def _classified_square(N: int = N_SMALL, seed: int = 1) -> gpd.GeoDataFrame:
     """A square grid of extent N with random blobby classes 0-2, from the stage 0 cache."""
     square = grids.load(N).square_grid.copy()
     rng = np.random.default_rng(seed)
@@ -69,7 +71,7 @@ def _regular_hex_grid(hex_grid: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
 
 
 def test_hexlm_circle_matches_regular_hexagon():
-    hex_grid = _regular_hex_grid(grids.load(8).hex_grid)
+    hex_grid = _regular_hex_grid(grids.load(N_SMALL).hex_grid)
     board = hexulm.checkerboard(hex_grid)  # every patch a single cell
     assert math.isclose(hexlm.mean_shape_index_circle(board), _hex_closed_form(1, 6), rel_tol=1e-3)
 
@@ -82,33 +84,21 @@ def test_hexlm_circle_matches_regular_hexagon():
 
 
 def test_hexlm_circle_on_real_cells_within_their_irregularity():
-    board = hexulm.checkerboard(grids.load(8).hex_grid)
+    board = hexulm.checkerboard(grids.load(N_SMALL).hex_grid)
     ratio = hexlm.mean_shape_index_circle(board) / _hex_closed_form(1, 6)
     assert 1 < ratio < 1.01, ratio  # the real cells' perimeter excess over a regular hexagon, ~0.9 % at Tartu
 
 
-def test_hexlm_edge_density_bit_identical():
+def test_hexlm_edge_density_matches_reference():
+    # the side lengths and areas are now computed vectorised (great-circle distances and spherical excess) rather than per cell by
+    # Geod.geometry_area_perimeter, which changes the last digits only; the stored values are from the per-cell computation
     stored = json.loads(reference.REFERENCE.read_text(encoding='utf-8'))
     values = stored['values']
     checked = 0
     for case, gdf, column, z7 in reference.reference_cases():
         for count_boundary in (False, True):
             key = f'{case}:count_boundary={count_boundary}'
-            assert repr(hexlm.edge_density(gdf, column, count_boundary, z7)) == values[key], key
+            assert math.isclose(hexlm.edge_density(gdf, column, count_boundary, z7), float(values[key]), rel_tol=1e-9), key
             checked += 1
     assert checked == len(values) == 72
 
-
-def test_neighbour_cache_leaves_hex_metrics_unchanged():
-    from grid_vs_vector import metrics  # patches hexlm._dggs_neighbours with the memoised version
-    hex_grid = grids.load(8).hex_grid.copy()
-    hex_grid['class'] = (shapely.get_x(shapely.centroid(hex_grid.geometry.to_numpy())) * 1e4 % 3).astype(np.int64)
-    cached = metrics.hex_metrics(hex_grid)
-    try:
-        hexlm._dggs_neighbours = hexulm._dggs_neighbours
-        uncached = metrics.hex_metrics(hex_grid)
-    finally:
-        hexlm._dggs_neighbours = metrics._cached_dggs_neighbours
-    assert cached.keys() == uncached.keys()
-    for key in cached:
-        assert repr(cached[key]) == repr(uncached[key]), key
