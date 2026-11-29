@@ -182,14 +182,26 @@ def hex_grid(S: tuple[float, float], C: tuple[float, float], n: int, workers: in
     return z7[chosen], lonlat[chosen]
 
 
+FOOTPRINT_EPS = 0.05  # metres by which the cells are widened before their union, to close the gaps DGGRID leaves between them
+
+
+def outline(cells: np.ndarray, eps: float = FOOTPRINT_EPS) -> shapely.Polygon:
+    """The outer outline of a ring of hex cells (EPSG:3301 polygons) around a grid, as a polygon without holes.
+
+    DGGRID rounds each cell's vertices on their own (to 1e-7 degrees), so the edges of neighbouring cells miss each other by up to about a centimetre; a union of the cells as they are leaves cracks, and where a crack runs across the ring, the ring falls apart and its outline encloses nothing but the ring. The cells are therefore widened by eps before the union, which closes the cracks, and the outline is narrowed by as much afterwards.
+    """
+    union = shapely.union_all(shapely.buffer(cells, eps, join_style='mitre'))
+    largest = max(shapely.get_parts(union), key=lambda g: g.area)
+    narrowed = shapely.buffer(shapely.Polygon(largest.exterior), -eps, join_style='mitre')
+    return max(shapely.get_parts(narrowed), key=lambda g: g.area)
+
+
 def hex_footprint(z7: np.ndarray, lonlat: np.ndarray) -> shapely.Polygon:
-    """The outline of the hex grid in EPSG:3301: the exterior of the union of its two outermost layers of cells (those with a neighbour missing, and their neighbours), which carries the whole outline without uniting millions of cells."""
+    """The outline of the hex grid in EPSG:3301: the outline of its two outermost layers of cells (those with a neighbour missing, and their neighbours), which carries the whole outline without uniting millions of cells; see outline."""
     nbr = hexulm._neighbour_table_from_index(hexulm._z7strings_to_index(z7))
     edge = np.flatnonzero((nbr < 0).any(axis=1))
     layer = np.unique(np.concatenate([edge, nbr[edge][nbr[edge] >= 0]]))
-    union = shapely.union_all(shapely.polygons(authalic_lonlat_to_3301(lonlat[layer])))
-    largest = max(shapely.get_parts(union), key=lambda g: g.area)
-    footprint = shapely.Polygon(largest.exterior)
+    footprint = outline(shapely.polygons(authalic_lonlat_to_3301(lonlat[layer])))
     # the outer layers form one ring around the grid only if they are connected; otherwise the outline would be that of a piece of them
     assert abs(footprint.area / (len(z7) * config.CELL_SIZE ** 2) - 1) < 0.01, f'hex footprint area {footprint.area:.0f} m2 for {len(z7)} cells'
     return footprint
