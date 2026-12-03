@@ -70,3 +70,20 @@ def test_thresholds():
     assert list(truths.classify(values, taus)) == [0, 0, 0, 1, 1, 1, 1, 1, 1, 1]
     taus = truths.thresholds(values, np.ones(10), [0.25, 0.25, 0.5])
     assert np.bincount(truths.classify(values, taus)).tolist() == [3, 2, 5]
+
+
+def test_pieces_touching_the_area_along_a_side_keep_their_classes():
+    """Regression: a piece that touches the edge of the area along a side from outside comes out of the intersection as a GeometryCollection
+    (a polygon plus a line), as on the jagged hex footprint; its outline must still enter the noding, or the faces of two such neighbouring
+    pieces merge into one class (class shares off by up to 0.4 in ~11 % of the first neutral run's hex truths)."""
+    area = shapely.union_all([shapely.box(0, 0, 4, 1), shapely.box(0, 1, 1, 2), shapely.box(3, 1, 4, 2)])  # a U, area 6
+    p = shapely.box(1, 0.5, 1.5, 2)  # inside the U's gap, touching its left arm along x = 1
+    q = shapely.box(1.5, 0.5, 3, 2)  # touching its right arm along x = 3
+    rest = shapely.difference(shapely.box(0, 0, 4, 2), shapely.union(p, q))
+    pieces = np.array([p, q, rest], dtype=object)
+    assert (shapely.get_type_id(shapely.intersection(pieces[:2], area)) == 7).all()  # the case under test
+
+    out = truths.coverage_from_pieces(pieces, np.array([0, 1, 0]), area)
+    areas = out.assign(a=out.area).groupby('class')['a'].sum()
+    assert np.isclose(areas.sum(), 6.0)
+    assert np.isclose(areas[1], 0.75), areas.to_dict()  # q's part inside the U: 1.5 × 0.5; p's 0.25 stays class 0

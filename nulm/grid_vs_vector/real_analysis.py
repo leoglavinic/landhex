@@ -41,10 +41,11 @@ def tests(err: pd.DataFrame, diffs: pd.DataFrame) -> pd.DataFrame:
     for metric in analysis.TRUTH_METRICS:
         sub = table.xs(metric, level='metric')
         measure = '|log ratio|' if metric in analysis.LOG_RATIO_METRICS else '|difference|'
+        tol = analysis.TIE_TOLERANCE.get(metric, 0.0)
         for a, b in analysis.accuracy_pairs(metric):
             rows.append({'metric': metric, 'kind': 'accuracy', 'tested': measure, 'comparison': f'{a}-{b}', 'a': a, 'b': b,
-                         **_counts(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True),
-                         **analysis.paired_test(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True)})
+                         **_counts(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True, tie_tol=tol),
+                         **analysis.paired_test(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True, tie_tol=tol)})
     for (metric, comparison), sub in diffs.groupby(['metric', 'comparison'], sort=False):
         a, b = comparison.split('-')
         rows.append({'metric': metric, 'kind': 'grid_only', 'tested': 'value', 'comparison': comparison, 'a': a, 'b': b,
@@ -58,10 +59,11 @@ def tests(err: pd.DataFrame, diffs: pd.DataFrame) -> pd.DataFrame:
     return t
 
 
-def _counts(a: np.ndarray, b: np.ndarray, a_wins_when_smaller: bool) -> dict:
-    """Number of landscapes (with both values defined) in which a wins, b wins, or they are equal."""
+def _counts(a: np.ndarray, b: np.ndarray, a_wins_when_smaller: bool, tie_tol: float = 0.0) -> dict:
+    """Number of landscapes (with both values defined) in which a wins, b wins, or they are equal (differing by at most tie_tol, as in analysis.paired_test)."""
     keep = ~(np.isnan(a) | np.isnan(b))
     d = a[keep] - b[keep]
+    d[np.abs(d) <= tie_tol] = 0.0
     a_wins = (d < 0) if a_wins_when_smaller else (d > 0)
     b_wins = (d > 0) if a_wins_when_smaller else (d < 0)
     return {'landscapes_a_wins': int(a_wins.sum()), 'landscapes_b_wins': int(b_wins.sum()), 'landscapes_equal': int((d == 0).sum())}

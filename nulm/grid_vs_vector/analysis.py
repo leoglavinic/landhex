@@ -34,6 +34,11 @@ TRUTH_METRICS = tuple(m for m in config.METRICS if m not in config.GRID_ONLY_MET
 GRID_ONLY_PAIRS = (('hex', 'sq4'), ('hex', 'sq8'), ('sq4', 'sq8'))
 COMPARISON_COLOURS = {'hex-sq4': PARADIGM_COLOURS['sq4'], 'hex-sq8': PARADIGM_COLOURS['sq8'], 'sq4-sq8': '#7b7b7b'}
 ALPHA = 0.05
+# |error| differences up to this size count as ties in the tests. PD and AREA_MN divide or multiply NP by the landscape area, which hexlm takes
+# from the nominal IGEO7 cell area on the authalic sphere and vectlm from the planar EPSG:3301 polygons; this shifts every hex log ratio by a
+# constant ~2.8e-5 (squares ~8e-7). Where two grids count the patches equally well, that offset alone would decide the comparison against hex.
+# 1e-4 lies above the offset and below any genuine one-patch difference, ln(1 + 1/NP), for NP up to 10,000 patches.
+TIE_TOLERANCE = {'PD': 1e-4, 'AREA_MN': 1e-4}
 KEY = ['config_id', 'family', 'generator', 'replicate', 'metric']
 
 
@@ -155,16 +160,17 @@ def describe(frame: pd.DataFrame, by: list[str], column: str) -> pd.DataFrame:
 
 # ======== TESTS ========
 
-def paired_test(a: np.ndarray, b: np.ndarray, a_wins_when_smaller: bool) -> dict:
-    """Paired two-sided Wilcoxon signed-rank test of a against b on the pairs where both are defined, zero differences dropped (scipy's default); the share of pairs a wins, ties counting half; the median of a − b."""
+def paired_test(a: np.ndarray, b: np.ndarray, a_wins_when_smaller: bool, tie_tol: float = 0.0) -> dict:
+    """Paired two-sided Wilcoxon signed-rank test of a against b on the pairs where both are defined, differences of at most tie_tol in size set to zero and zero differences dropped (scipy's default); the share of pairs a wins, ties counting half; the median of a − b."""
     keep = ~(np.isnan(a) | np.isnan(b))
     d = a[keep] - b[keep]
+    d[np.abs(d) <= tie_tol] = 0.0
     n_pairs, n_nonzero = len(d), int(np.count_nonzero(d))
     statistic = p = np.nan
     if n_nonzero > 0:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            result = stats.wilcoxon(a[keep], b[keep])
+            result = stats.wilcoxon(d)
         statistic, p = float(result.statistic), float(result.pvalue)
     wins = (d < 0) if a_wins_when_smaller else (d > 0)
     share = float((wins.sum() + 0.5 * (d == 0).sum()) / n_pairs) if n_pairs else np.nan
@@ -191,7 +197,7 @@ def tests(err: pd.DataFrame, diffs: pd.DataFrame) -> pd.DataFrame:
         measure = '|log ratio|' if metric in LOG_RATIO_METRICS else '|difference|'
         for a, b in accuracy_pairs(metric):
             rows.append({'config_id': cid, 'generator': generator, 'metric': metric, 'kind': 'accuracy', 'tested': measure, 'comparison': f'{a}-{b}', 'a': a, 'b': b,
-                         **paired_test(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True)})
+                         **paired_test(sub[a].to_numpy(float), sub[b].to_numpy(float), a_wins_when_smaller=True, tie_tol=TIE_TOLERANCE.get(metric, 0.0))})
     for (cid, generator, metric, comparison), sub in diffs[diffs['family'] == 'neutral'].groupby(['config_id', 'generator', 'metric', 'comparison'], sort=False):
         a, b = comparison.split('-')
         rows.append({'config_id': cid, 'generator': generator, 'metric': metric, 'kind': 'grid_only', 'tested': 'value', 'comparison': comparison, 'a': a, 'b': b,

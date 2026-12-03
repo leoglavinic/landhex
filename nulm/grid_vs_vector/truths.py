@@ -88,9 +88,14 @@ def coverage_from_pieces(geoms: np.ndarray, classes: np.ndarray, area: Polygon, 
     Returns:
         geopandas.GeoDataFrame: Single-part polygons with an int64 'class' column, validated with vectlm.validate_coverage.
     """
-    geoms = shapely.intersection(geoms, area)
-    keep = ~shapely.is_empty(geoms) & (shapely.area(geoms) > 0)
-    geoms, classes = geoms[keep], np.asarray(classes)[keep]
+    # The intersection can return a GeometryCollection, a polygon with stray lines or points where a piece touches the edge of area along a
+    # side (as on the jagged hex footprint). shapely.boundary is undefined for collections and returns None, so such a piece's outline would be
+    # missing from the linework and the faces on either side of it would merge; only the polygonal parts are kept, each with its piece's class.
+    parts, index = shapely.get_parts(shapely.intersection(geoms, area), return_index=True)
+    parts, inner = shapely.get_parts(parts, return_index=True)  # a collection may hold a MultiPolygon
+    index = index[inner]
+    keep = (shapely.get_type_id(parts) == 3) & (shapely.area(parts) > 0)
+    geoms, classes = parts[keep], np.asarray(classes)[index[keep]]
 
     linework = shapely.union_all(np.append(shapely.boundary(geoms), area.boundary), grid_size=PRECISION)
     faces = shapely.get_parts(shapely.polygonize(shapely.get_parts(linework)))

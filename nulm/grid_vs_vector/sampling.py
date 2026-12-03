@@ -31,11 +31,14 @@ def clip_to_hex(truth: gpd.GeoDataFrame, grids: GridSet) -> gpd.GeoDataFrame:
     """The truth clipped to the cleaned hex footprint (vector_hex), exploded into single-part polygons and validated.
 
     Clipping each polygon on its own computes the points where a shared edge leaves the footprint twice, and snapping to the precision grid can then resolve near-coincident vertices differently in the two neighbours, which breaks the coverage; the clipped pieces are therefore re-noded with truths.coverage_from_pieces, as the truths themselves are.
+
+    The footprint is first snapped to that same precision grid, as its vertices, unlike those of the truth domain and the square footprint, lie off it; the noding would otherwise snap them anyway, leaving stretches of the outline as dangles a fraction of a millimetre beside the pieces' edges. The main defect of the first neutral run (classes merged in ~11 % of the replicates) was a different one, fixed in truths.coverage_from_pieces: pieces touching the jagged footprint along a side came out of the intersection as GeometryCollections, whose outline shapely.boundary drops.
     """
-    pre = truth[truth.geometry.intersects(grids.hex_footprint)]
-    geoms = shapely.intersection(pre.geometry.to_numpy(), grids.hex_footprint)
+    footprint = shapely.set_precision(grids.hex_footprint, truths.PRECISION)
+    pre = truth[truth.geometry.intersects(footprint)]
+    geoms = shapely.intersection(pre.geometry.to_numpy(), footprint)
     pieces = _polygons_only(geoms, pre['class'].to_numpy())
-    return truths.coverage_from_pieces(pieces.geometry.to_numpy(), pieces['class'].to_numpy(), grids.hex_footprint, truth.crs)
+    return truths.coverage_from_pieces(pieces.geometry.to_numpy(), pieces['class'].to_numpy(), footprint, truth.crs)
 
 
 def _geoms(cells: gpd.GeoDataFrame | gpd.GeoSeries | np.ndarray) -> np.ndarray:
